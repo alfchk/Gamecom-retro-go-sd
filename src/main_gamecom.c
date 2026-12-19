@@ -1,6 +1,7 @@
 /*
  * Tiger Game.com for the Game & Watch (Retro-Go SD).
  *
+ * Standalone core (sdk/): the launcher loads /cores/gamecom.bin from the SD card.
  * Porting layer for the nugget-tgc core (core/, BSD-3-Clause): firmware and cartridge loading,
  * video scaling, audio, buttons and a stylus cursor, save states and the battery-backed RAM.
  *
@@ -23,25 +24,28 @@
  * 49 Hz, programmed by the game) as needed to produce it, so the game runs at its real speed.
  */
 #include <odroid_system.h>
+#include <stdint.h>
+#include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
-#include <assert.h>
 
 #include "main.h"
+#include "stm32h7xx.h"
 #include "gw_lcd.h"
-#include "gw_linker.h"
-#include "gw_buttons.h"
+#include "gw_audio.h"
 #include "gw_malloc.h"
 #include "common.h"
 #include "rom_manager.h"
-#include "appid.h"
-#include "rg_i18n.h"
-#include "rg_storage.h"
+#include "odroid_settings.h"
 #include "odroid_overlay.h"
+#include "appid.h"
+#include "rg_storage.h"
+#include "gw_core_bridge.h"
 
 #include "gamecom.h"
 #include "gc_autostart.h"
-#include "main_gamecom.h"
+
+int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot);
 
 #define GC_FPS            50
 #define GC_SAMPLE_RATE    32000
@@ -171,7 +175,7 @@ static bool LoadState(const char *savePathName)
 {
     size_t size = gc_state_size();
     uint8_t *data = (uint8_t *)lcd_get_active_buffer();
-    assert(size <= GW_LCD_FRAME_SIZE);
+    if (size > GW_LCD_FRAME_SIZE) return false;
 
     FILE *file = fopen(savePathName, "rb");
     if (file == NULL) return false;
@@ -193,7 +197,7 @@ static bool SaveState(const char *savePathName)
     size_t size = gc_state_size();
     lcd_wait_for_vblank();
     uint8_t *data = (uint8_t *)lcd_get_active_buffer();
-    assert(size <= GW_LCD_FRAME_SIZE);
+    if (size > GW_LCD_FRAME_SIZE) return false;
 
     if (gc_state_save(data, size) != 0) return false;
     FILE *file = fopen(savePathName, "wb");
@@ -362,13 +366,30 @@ static void pcm_submit(void)
 }
 
 /* ------------------------------------------------------------------ */
-static void fatal(const char *msg)
+/* Show an error for a few seconds, then go back to the launcher */
+static void fatal(const char *line1, const char *line2)
 {
-    printf("gamecom: %s\n", msg);
-    lcd_clear_buffers();
-    odroid_overlay_alert(msg);
+    printf("gamecom: %s %s\n", line1, line2);
+    for (int i = 0; i < 2; i++) {
+        lcd_clear_active_buffer();
+        odroid_overlay_draw_text(8, 100, GW_LCD_WIDTH - 16, line1, 0xFFFF, 0x0000);
+        odroid_overlay_draw_text(8, 116, GW_LCD_WIDTH - 16, line2, 0xFFFF, 0x0000);
+        lcd_swap();
+        lcd_wait_for_vblank();
+    }
+    for (int i = 0; i < 50; i++) { wdog_refresh(); HAL_Delay(100); }
     odroid_system_switch_app(0);
     while (1) { wdog_refresh(); HAL_Delay(100); }
+}
+
+/* After sleep: back to the clock set at start (see app_main_gamecom) */
+static void sleep_wake_up(void)
+{
+    if (odroid_settings_cpu_oc_level_get() == 0) {
+        SystemClock_Config(2);
+        odroid_audio_init(odroid_audio_sample_rate_get());
+        audio_start_playing_full_length(audio_get_buffer_full_length());
+    }
 }
 
 static bool load_firmware(void)
@@ -408,14 +429,14 @@ static bool load_cartridge(void)
     return true;
 }
 
-void app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
+int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
 {
     char palette_value[16];
     char ab_value[16];
     char autostart_value[16];
     odroid_gamepad_state_t joystick;
     odroid_dialog_choice_t options[] = {
-        {100, curr_lang->s_Palette, palette_value, 1, &palette_update_cb},
+        {100, "Palette", palette_value, 1, &palette_update_cb},
         {101, "A/B buttons", ab_value, 1, &ab_update_cb},
         {102, "Press MENU", "", 1, &press_menu_cb},
         {103, "Press SOUND", "", 1, &press_sound_cb},
@@ -423,7 +444,9 @@ void app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot
         ODROID_DIALOG_CHOICE_LAST
     };
 
-    ram_start = (uint32_t)&_OVERLAY_GAMECOM_BSS_END;
+    /* The CPU's top stock-safe clock when no overclocking is set (as the other external cores) */
+    if (odroid_settings_cpu_oc_level_get() == 0)
+        SystemClock_Config(2);
 
     if (start_paused) {
         common_emu_state.pause_after_frames = 2;
@@ -434,8 +457,9 @@ void app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot
     common_emu_state.frame_time_10us = (uint16_t)(100000 / GC_FPS + 0.5f);
     lcd_set_refresh_rate(GC_FPS);
 
-    odroid_system_init(APPID_GAMECOM, GC_SAMPLE_RATE);
-    odroid_system_emu_init(&LoadState, &SaveState, &Screenshot, &Shutdown, NULL, &gc_sram_save, NULL);
+    odroid_system_init(APPID_CORE, GC_SAMPLE_RATE);
+    odroid_system_emu_init(&LoadState, &SaveState, &Screenshot, &Shutdown, &sleep_wake_up, &gc_sram_save, NULL);
+    lcd_setup_framebuffers(LCD_MODE_RGB565);
 
     palette_index = odroid_settings_Palette_get();
     if (palette_index < 0 || palette_index >= PALETTE_COUNT) palette_index = 1;
@@ -444,9 +468,9 @@ void app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot
     gc_set_sample_rate(GC_SAMPLE_RATE);
 
     if (!load_firmware())
-        fatal("Game.com firmware missing: put internal.bin and external.bin in /bios/gamecom/");
+        fatal("Game.com firmware missing:", "/bios/gamecom/internal.bin + external.bin");
     if (!load_cartridge())
-        fatal("This Game.com cartridge could not be loaded");
+        fatal("This Game.com cartridge", "could not be loaded");
 
     gc_sram_load();
     gc_reset();
@@ -484,4 +508,5 @@ void app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot
         pcm_submit();
         common_emu_sound_sync(false);
     }
+    return 0;
 }
