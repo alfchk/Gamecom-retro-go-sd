@@ -281,6 +281,44 @@ static bool autostart_update_cb(odroid_dialog_choice_t *option, odroid_dialog_ev
     return event == ODROID_DIALOG_ENTER;
 }
 
+/* Speed display: share of the Game & Watch CPU spent emulating, Game.com frames per second and
+   emulated time per real second, over the last second */
+static bool show_speed = true;
+static char speed_text[48];
+static uint32_t speed_busy_cycles, speed_frames, speed_samples, speed_t0, speed_c0;
+
+static bool speed_update_cb(odroid_dialog_choice_t *option, odroid_dialog_event_t event, uint32_t repeat)
+{
+    if (event == ODROID_DIALOG_PREV || event == ODROID_DIALOG_NEXT) show_speed = !show_speed;
+    strcpy(option->value, show_speed ? "On" : "Off");
+    return event == ODROID_DIALOG_ENTER;
+}
+
+static void speed_init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->LAR = 0xC5ACCE55;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    speed_t0 = HAL_GetTick();
+    speed_c0 = DWT->CYCCNT;
+}
+
+static void speed_tick(void)
+{
+    uint32_t now = HAL_GetTick();
+    if (now - speed_t0 < 1000) return;
+    uint32_t total = DWT->CYCCNT - speed_c0;
+    uint32_t ms = now - speed_t0;
+    unsigned busy = total ? (unsigned)((uint64_t)speed_busy_cycles * 100 / total) : 0;
+    unsigned fps = (unsigned)(speed_frames * 1000u / ms);
+    unsigned rt = (unsigned)((uint64_t)speed_samples * 100000u / ((uint64_t)GC_SAMPLE_RATE * ms));
+    snprintf(speed_text, sizeof(speed_text), "CPU %u%% %ufps %u%% %luMHz", busy, fps, rt,
+             (unsigned long)((uint64_t)total * 1000u / ms / 1000000u));
+    speed_busy_cycles = speed_frames = speed_samples = 0;
+    speed_t0 = now;
+    speed_c0 = DWT->CYCCNT;
+}
+
 static bool press_menu_cb(odroid_dialog_choice_t *option, odroid_dialog_event_t event, uint32_t repeat)
 {
     if (event == ODROID_DIALOG_ENTER) press_menu_frames = 6;
@@ -349,9 +387,12 @@ static void run_emulated_frame(void)
         gc_set_stylus(cursor_x, cursor_y, stylus_from_pad);
 
     gc_run_frame();
+    speed_frames++;
 
     size_t room = sizeof(audio_acc) / sizeof(audio_acc[0]) - (size_t)audio_fill;
-    audio_fill += (int)gc_read_audio(&audio_acc[audio_fill], room);
+    int got = (int)gc_read_audio(&audio_acc[audio_fill], room);
+    audio_fill += got;
+    speed_samples += (uint32_t)got;
 }
 
 static void pcm_submit(void)
@@ -452,6 +493,7 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
     char palette_value[16];
     char ab_value[16];
     char autostart_value[16];
+    char speed_value[16];
     odroid_gamepad_state_t joystick;
     odroid_dialog_choice_t options[] = {
         {100, "Palette", palette_value, 1, &palette_update_cb},
@@ -459,6 +501,7 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
         {102, "Press MENU", "", 1, &press_menu_cb},
         {103, "Press SOUND", "", 1, &press_sound_cb},
         {104, "Auto-start cartridge", autostart_value, 1, &autostart_update_cb},
+        {105, "Show speed", speed_value, 1, &speed_update_cb},
         ODROID_DIALOG_CHOICE_LAST
     };
 
@@ -503,6 +546,7 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
         lcd_clear_buffers();
     }
 
+    speed_init();
     while (true) {
         wdog_refresh();
 
@@ -514,13 +558,20 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
         read_input(&joystick);
 
         /* Emulate until there is one LCD frame's worth of sound */
+        uint32_t c_start = DWT->CYCCNT;
         while (audio_fill < audio_get_buffer_length())
             run_emulated_frame();
 
         if (drawFrame) {
             blit();
+            speed_busy_cycles += DWT->CYCCNT - c_start;
+            if (show_speed && speed_text[0])
+                odroid_overlay_draw_text(0, 0, GW_LCD_WIDTH, speed_text, 0xFFFF, 0x0000);
             lcd_swap();
+        } else {
+            speed_busy_cycles += DWT->CYCCNT - c_start;
         }
+        speed_tick();
 
         pcm_submit();
         common_emu_sound_sync(false);

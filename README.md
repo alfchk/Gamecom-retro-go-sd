@@ -29,7 +29,9 @@ nothing in the firmware has to change.
   palettes.
 - **Saves:** Retro-Go states (Save & Continue, Reload…), and the console's battery-backed memory
   (phone book, high scores) next to the game's other saves.
-- **The menu:** *Palette*, *A/B buttons*, *Press MENU*, *Press SOUND*, *Auto-start cartridge*.
+- **The menu:** *Palette*, *A/B buttons*, *Press MENU*, *Press SOUND*, *Auto-start cartridge*,
+  *Show speed* (top left: share of the Game & Watch CPU used, Game.com frames per second, speed
+  compared to the real console, CPU clock).
 - **Speed:** with no overclocking set, the core runs the CPU at its top stock-safe clock, as the
   other external cores do.
 
@@ -46,7 +48,13 @@ The core is nugget-tgc's, made faster for the console's Cortex-M7 without changi
   game touches their registers; while the CPU is halted, time jumps to the next event;
 - the sound generators and the output samples are computed together in time order, to the cycle,
   so they never interrupt the CPU emulation;
-- the blitter writes 4 pixels at a time, uses `memset` for fills and `memmove` for plain copies;
+- the blitter writes 4 pixels at a time (16 for transparent blits), uses `memset` for fills and
+  `memmove` for plain copies;
+- full-screen redraws are deferred: a blit that fills the screen with one shade and the blits from
+  ROM or from the same page that follow it are recorded, and only run when the page is shown,
+  saved or used. A chain already run from the same starting page is not run again: its result is
+  copied (Fighters MegaMix and Monopoly redraw the same screen up to 40 times a frame on their
+  title screens);
 - the 256 KB firmware (which runs the Tiger logo, the menus and the system routines the games call)
   is copied to internal RAM; the cartridge is read in place from flash;
 - the sound is mixed in fixed point;

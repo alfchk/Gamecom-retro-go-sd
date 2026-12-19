@@ -418,6 +418,30 @@ static void internal_w(uint16_t offset, uint8_t data)
 
 /* ------------------------------------------------------------------ */
 /* Bus */
+/* The blitter registers when a blit starts */
+typedef struct {
+    uint8_t dmc, dmdx, dmdy, dmx1, dmy1, dmx2, dmy2, dmpl, lch, dmvp, dmbr;
+    int8_t cart_sel;
+} dma_regs_t;
+
+#define BLIT_CHAIN_MAX 6
+#define BLIT_OUTSIDE_MAX 256
+typedef struct { dma_regs_t op[BLIT_CHAIN_MAX]; int n; uint32_t rect; } blit_chain_t;
+/* A chain that was run: the page past the rectangle before it ran, and the page it gave */
+typedef struct {
+    blit_chain_t chain;
+    uint8_t outside[BLIT_OUTSIDE_MAX];
+    uint8_t result[0x2000];
+} blit_result_t;
+#define BLIT_RESULTS 2
+static blit_chain_t  blit_pending[2];                /* recorded, not run yet (n = 0: none) */
+static blit_result_t blit_results[2][BLIT_RESULTS];  /* per page; chain.n = 0: free */
+static int8_t        blit_current[2] = { -1, -1 };    /* the result the page holds now (-1: unknown) */
+static uint8_t       blit_victim[2];
+static void vram_page_touch(int p);
+static void vram_need_all(void);
+static void vram_lazy_reset(void);
+
 static uint8_t bus_read(uint16_t a)
 {
     if (a < 0x0400) {
@@ -464,39 +488,55 @@ void bus_write(uint16_t a, uint8_t d)
         else M.ram[a] = d;
         return;
     }
-    if (a >= 0xA000 && a < 0xE000) { M.vram[a - 0xA000] = d; vram_dirty = 1; return; }
+    if (a >= 0xA000 && a < 0xE000) {
+        int p = (a >= 0xC000);
+        if (blit_pending[p].n | (blit_current[p] >= 0)) vram_page_touch(p);
+        M.vram[a - 0xA000] = d; vram_dirty = 1; return;
+    }
     if (a >= 0xE000) { M.xram[a - 0xE000] = d; return; }
 }
 
 /* ------------------------------------------------------------------ */
 /* Blitter DMA. Runs while the CPU is halted. */
-static void handle_dma(void)
+/* 16 pixels (4 bytes) at once: the palette applied to every 2-bit pixel, and the mask of the
+   non-zero (opaque) ones. c[k] is palette entry k repeated over the word. */
+static inline uint32_t swar_blend(uint32_t w, uint32_t d, uint32_t c1, uint32_t c2, uint32_t c3)
 {
-    uint8_t dmc = M.ram[R_DMC];
-    if (!(dmc & 0x80)) return;
+    /* transparent: pixel 0 keeps the destination, pixels 1-3 get their palette entry */
+    const uint32_t L = 0x55555555u;
+    uint32_t lo = w & L, hi = (w >> 1) & L;
+    uint32_t p1 = lo & ~hi, p2 = hi & ~lo, p3 = lo & hi;
+    uint32_t m = (lo | hi) * 3u;
+    uint32_t r = ((p1 * 3u) & c1) | ((p2 * 3u) & c2) | ((p3 * 3u) & c3);
+    return (d & ~m) | r;
+}
+
+static void blit_run(const dma_regs_t *r)
+{
+    uint8_t dmc = r->dmc;
 
     int overwrite = dmc & 1;
     int mode = dmc & 0x06;
     int adjust_x = (dmc & 0x08) ? -1 : 1;
     int decrement_y = (dmc & 0x10) ? 1 : 0;
 
-    uint8_t block_w = M.ram[R_DMDX], block_h = M.ram[R_DMDY];
-    uint8_t sx = M.ram[R_DMX1], sy = M.ram[R_DMY1];
-    uint8_t dx = M.ram[R_DMX2], dy = M.ram[R_DMY2];
-    uint8_t pal = M.ram[R_DMPL];
-    uint16_t src_w = (M.ram[R_LCH] & 0x20) ? 50 : 40;
+    uint8_t block_w = r->dmdx, block_h = r->dmdy;
+    uint8_t sx = r->dmx1, sy = r->dmy1;
+    uint8_t dx = r->dmx2, dy = r->dmy2;
+    uint8_t pal = r->dmpl;
+    uint16_t src_w = (r->lch & 0x20) ? 50 : 40;
     uint16_t dst_w = src_w;
     uint16_t src_mask = 0x1FFF, dst_mask = 0x1FFF;
-    const uint8_t *src = &M.vram[(M.ram[R_DMVP] & 1) ? 0x2000 : 0];
-    uint8_t *dst = &M.vram[(M.ram[R_DMVP] & 2) ? 0x2000 : 0];
+    const uint8_t *src = &M.vram[(r->dmvp & 1) ? 0x2000 : 0];
+    uint8_t *dst = &M.vram[(r->dmvp & 2) ? 0x2000 : 0];
 
     switch (mode) {
     case 0x00: break;  /* VRAM -> VRAM */
     case 0x02:         /* ROM -> VRAM */
         src_w = 64;
         src_mask = 0x3FFF;
-        if (M.ram[R_DMBR] < 16) src = kernel + ((uint32_t)M.ram[R_DMBR] << 14);
-        else if (M.cart_sel >= 0 && cart[M.cart_sel]) src = cart_window(M.cart_sel, (uint32_t)M.ram[R_DMBR] << 14);
+        if (r->dmbr < 16) src = kernel + ((uint32_t)r->dmbr << 14);
+        else if (r->cart_sel >= 0 && cart[r->cart_sel]) src = cart_window(r->cart_sel, (uint32_t)r->dmbr << 14);
         break;
     case 0x04:         /* extended RAM -> VRAM */
         src_w = 64;
@@ -524,13 +564,15 @@ static void handle_dma(void)
     for (int n = 0; n < 16; n++) remap[n] = (uint8_t)((pv[n >> 2] << 2) | pv[n & 3]);
     static const uint8_t nz[16] = {            /* 11 for every non-zero (opaque) pixel of a nibble */
         0x0, 0x3, 0x3, 0x3, 0xC, 0xF, 0xF, 0xF, 0xC, 0xF, 0xF, 0xF, 0xC, 0xF, 0xF, 0xF };
-    const int same_buffer = (mode == 0x00) && ((M.ram[R_DMVP] & 1) == ((M.ram[R_DMVP] >> 1) & 1));
+    const int same_buffer = (mode == 0x00) && ((r->dmvp & 1) == ((r->dmvp >> 1) & 1));
     const int aligned = (sx & 3) == (dx & 3);
     const int fast = adjust_x == 1 && (aligned || !same_buffer);
     /* For big blits, palette and opaque mask for a whole byte (4 pixels) at once */
-    static uint8_t remap8[256], nz8[256];
+    static uint8_t nz8[256];
     static int nz8_ready;
-    static uint8_t remap8_pal = 0, remap8_valid = 0;
+    /* palette tables of the last 4 palettes used (games often alternate between two) */
+    static uint8_t remap8_cache[4][256], remap8_pal[4], remap8_valid[4], remap8_next;
+    const uint8_t *remap8 = remap8_cache[0];
     const int full_lut = fast && (block_w + 1) * (block_h + 1) >= 512;
     const int fill = pv[0] == pv[1] && pv[1] == pv[2] && pv[2] == pv[3];
     const uint8_t fill_byte = (uint8_t)(pv[0] * 0x55);
@@ -539,10 +581,15 @@ static void handle_dma(void)
             for (int v = 0; v < 256; v++) nz8[v] = (uint8_t)((nz[v >> 4] << 4) | nz[v & 15]);
             nz8_ready = 1;
         }
-        if (!remap8_valid || remap8_pal != pal) {
-            for (int v = 0; v < 256; v++) remap8[v] = (uint8_t)((remap[v >> 4] << 4) | remap[v & 15]);
-            remap8_pal = pal; remap8_valid = 1;
+        int k = 0;
+        while (k < 4 && !(remap8_valid[k] && remap8_pal[k] == pal)) k++;
+        if (k == 4) {
+            k = remap8_next; remap8_next = (uint8_t)((remap8_next + 1) & 3);
+            uint8_t *t = remap8_cache[k];
+            for (int v = 0; v < 256; v++) t[v] = (uint8_t)((remap[v >> 4] << 4) | remap[v & 15]);
+            remap8_pal[k] = pal; remap8_valid[k] = 1;
         }
+        remap8 = remap8_cache[k];
     }
 
     uint32_t src_line = (uint32_t)(src_w * sy + (sx >> 2));
@@ -585,10 +632,27 @@ static void handle_dma(void)
                                hardware does, equals memmove unless the destination starts
                                inside the source (then the loop below repeats bytes, as it should) */
                             memmove(dp, sp, (size_t)nbytes);
-                        else if (overwrite) for (int i = 0; i < nbytes; i++) dp[i] = remap8[sp[i]];
-                        else for (int i = 0; i < nbytes; i++) {
-                            unsigned sb = sp[i];
-                            if (sb) { uint8_t m = nz8[sb]; dp[i] = (uint8_t)((dp[i] & ~m) | (remap8[sb] & m)); }
+                        else {
+                            int i = 0;
+                            if (!overwrite && (sp + nbytes <= dp || dp + nbytes <= sp)) {
+                                /* transparent, no overlap: 4 bytes (16 pixels) at a time */
+                                const uint32_t c1 = pv[1] * 0x55555555u, c2 = pv[2] * 0x55555555u,
+                                               c3 = pv[3] * 0x55555555u;
+                                const int nw = nbytes & ~3;
+                                for (; i < nw; i += 4) {
+                                    uint32_t w, d;
+                                    memcpy(&w, sp + i, 4);
+                                    if (!w) continue;   /* all transparent */
+                                    memcpy(&d, dp + i, 4);
+                                    d = swar_blend(w, d, c1, c2, c3);
+                                    memcpy(dp + i, &d, 4);
+                                }
+                            }
+                            if (overwrite) for (; i < nbytes; i++) dp[i] = remap8[sp[i]];
+                            else for (; i < nbytes; i++) {
+                                unsigned sb = sp[i];
+                                if (sb) { uint8_t m = nz8[sb]; dp[i] = (uint8_t)((dp[i] & ~m) | (remap8[sb] & m)); }
+                            }
                         }
                     } else {
                         /* different buffers (see 'fast') */
@@ -651,6 +715,111 @@ static void handle_dma(void)
         if (decrement_y) src_line -= src_w;
         else             src_line += src_w;
         dst_line += dst_w;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Deferred blits. VRAM is write-only for the CPU: what is drawn there only matters when it is
+   shown, saved, read by another blit or written by the CPU. Some games redraw the same screen
+   many times per frame (Fighters MegaMix fills both pages and draws the same full-screen text 40
+   times a frame). So a blit that fills a whole screen rectangle with one shade, and the blits
+   from ROM that follow it inside that rectangle, are only recorded. When the page is needed, the
+   recorded chain is run, unless it is the very chain that produced the page's current content
+   (nothing else has written the page since), in which case the content is already right. ROM
+   never changes, so the same chain always gives the same result. */
+
+static int blit_chain_equal(const blit_chain_t *a, const blit_chain_t *b)
+{
+    return a->n == b->n && a->rect == b->rect && !memcmp(a->op, b->op, (size_t)a->n * sizeof(a->op[0]));
+}
+
+/* The chain starts by filling the rectangle, so what it gives only depends on the rest of the page
+   (and on ROM, which never changes). A chain already run from the same rest of the page gives the
+   same page: it is copied (or kept, when the page holds it already) instead of being run again. */
+static void vram_page_need(int p)
+{
+    blit_chain_t *c = &blit_pending[p];
+    if (!c->n) return;
+    uint8_t *page = &M.vram[p ? 0x2000 : 0];
+    const uint32_t out = 0x2000 - c->rect;
+    int hit = -1;
+    for (int k = 0; k < BLIT_RESULTS; k++) {
+        blit_result_t *e = &blit_results[p][k];
+        if (blit_chain_equal(c, &e->chain) && !memcmp(page + c->rect, e->outside, out)) { hit = k; break; }
+    }
+    if (hit >= 0) {
+        if (blit_current[p] != hit) memcpy(page, blit_results[p][hit].result, 0x2000);
+    } else {
+        hit = blit_victim[p];
+        blit_victim[p] = (uint8_t)((hit + 1) % BLIT_RESULTS);
+        blit_result_t *e = &blit_results[p][hit];
+        memcpy(e->outside, page + c->rect, out);
+        for (int i = 0; i < c->n; i++) blit_run(&c->op[i]);
+        e->chain = *c;
+        memcpy(e->result, page, 0x2000);
+    }
+    blit_current[p] = (int8_t)hit;
+    c->n = 0;
+}
+
+/* the page is about to be changed by something other than a recorded chain */
+static void vram_page_touch(int p)
+{
+    vram_page_need(p);
+    blit_current[p] = -1;
+}
+
+static void vram_need_all(void) { vram_page_need(0); vram_page_need(1); }
+static void vram_lazy_reset(void)
+{
+    for (int p = 0; p < 2; p++) {
+        blit_pending[p].n = 0;
+        blit_current[p] = -1;
+        for (int k = 0; k < BLIT_RESULTS; k++) blit_results[p][k].chain.n = 0;
+    }
+}
+
+static void handle_dma(void)
+{
+    if (!(M.ram[R_DMC] & 0x80)) return;
+    dma_regs_t r;
+    memset(&r, 0, sizeof(r));
+    r.dmc = M.ram[R_DMC]; r.dmdx = M.ram[R_DMDX]; r.dmdy = M.ram[R_DMDY];
+    r.dmx1 = M.ram[R_DMX1]; r.dmy1 = M.ram[R_DMY1]; r.dmx2 = M.ram[R_DMX2]; r.dmy2 = M.ram[R_DMY2];
+    r.dmpl = M.ram[R_DMPL]; r.lch = M.ram[R_LCH]; r.dmvp = M.ram[R_DMVP]; r.dmbr = M.ram[R_DMBR];
+    r.cart_sel = M.cart_sel;
+
+    const int mode = r.dmc & 0x06;
+    const int dp = (r.dmvp & 2) ? 1 : 0;   /* destination VRAM page (modes 0, 2, 4) */
+    const uint32_t w = (r.lch & 0x20) ? 50 : 40;
+    const uint8_t pal = r.dmpl;
+    const int overwrite = r.dmc & 1;
+    const int fill = ((pal ^ (pal >> 2)) & 0x3F) == 0 && ((pal ^ (pal >> 4)) & 0x0F) == 0;
+    int recorded = 0;
+    if (mode != 0x06) {
+        /* a whole rectangle from the top of the page, one shade whatever the source */
+        const uint32_t rect = (uint32_t)(r.dmdy + 1) * w;
+        if (overwrite && fill && r.dmx2 == 0 && r.dmy2 == 0 && (uint32_t)r.dmdx + 1 == 4 * w &&
+            rect <= 0x2000 && rect >= 0x2000 - BLIT_OUTSIDE_MAX) {
+            /* the chain recorded so far first (it may have written past the rectangle); when it
+               is the chain that made the page, that is only a comparison */
+            vram_page_need(dp);
+            blit_chain_t *c = &blit_pending[dp];
+            c->n = 1; c->rect = rect; c->op[0] = r;
+            recorded = 1;
+        } else if (blit_pending[dp].n && blit_pending[dp].n < BLIT_CHAIN_MAX &&
+                   (mode == 0x02 || (mode == 0x00 && (r.dmvp & 1) == dp))) {
+            /* from ROM, or from the same page: depends only on the page and ROM */
+            blit_chain_t *c = &blit_pending[dp];
+            c->op[c->n++] = r;
+            recorded = 1;
+        }
+    }
+    if (!recorded) {
+        if (mode == 0x00) vram_page_need((r.dmvp & 1) ? 1 : 0);   /* VRAM source */
+        if (mode == 0x06) vram_page_need((r.dmvp & 1) ? 1 : 0);   /* VRAM -> extended RAM */
+        else vram_page_touch(dp);
+        blit_run(&r);
     }
 
     M.ram[R_DMC] &= 0x7f;
@@ -958,6 +1127,7 @@ static void render_frame(void)
         { 4, 3, 2, 0 }, { 4, 3, 1, 0 }, { 4, 3, 1, 0 }, { 4, 2, 1, 0 }
     };
     const uint8_t *pal = pals[(M.ram[R_LCDC] >> 4) & 3];
+    vram_need_all();
     const uint8_t *page = &M.vram[(M.ram[R_LCDC] & 0x40) ? 0x2000 : 0];
     /* VRAM is column-major: each of the 200 columns is 40 bytes = 160 pixels, MSB first */
     for (int x = 0; x < GC_SCREEN_W; x++) {
@@ -986,6 +1156,7 @@ static const uint8_t *lcd_pens(void)
 
 const uint8_t *gc_screen(uint8_t pens[4])
 {
+    vram_need_all();
     const uint8_t *pen = lcd_pens();
     if (!pen) return NULL;
     for (int i = 0; i < 4; i++) pens[i] = pen[i];
@@ -997,6 +1168,7 @@ uint8_t gc_pixel_pen(int x, int y)
     const uint8_t *pen = lcd_pens();
     if (!pen) return 4;
     if (x < 0 || x >= GC_SCREEN_W || y < 0 || y >= GC_SCREEN_H) return 4;
+    vram_need_all();
     const uint8_t *page = &M.vram[(M.ram[R_LCDC] & 0x40) ? 0x2000 : 0];
     uint8_t p = page[40 * x + (y >> 2)];
     return pen[(p >> ((3 - (y & 3)) << 1)) & 3];
@@ -1004,6 +1176,7 @@ uint8_t gc_pixel_pen(int x, int y)
 
 void gc_render_rgb565(uint16_t *dst, int pitch, const uint16_t colors[5])
 {
+    vram_need_all();
     const uint8_t *pen = lcd_pens();
     if (!pen) {
         for (int y = 0; y < GC_SCREEN_H; y++)
@@ -1214,6 +1387,7 @@ static int cart_size_standard(size_t size)
 
 static void set_cart(int slot, const uint8_t *rom, uint32_t size, uint8_t *alloc)
 {
+    vram_need_all();   /* recorded blits may read the old cartridge */
     free(cart_alloc[slot]);
     cart_alloc[slot] = alloc;
     cart[slot] = rom;
@@ -1328,6 +1502,7 @@ void gc_reset(void)
     memset((uint8_t *)&M + offsetof(gc_machine_t, xram) + sizeof(M.xram), 0,
            sizeof(M) - offsetof(gc_machine_t, xram) - sizeof(M.xram));
 
+    vram_lazy_reset();
     M.cart_sel = -1;
     M.frame_cycles = (uint32_t)(cpu_clock / (refresh_override > 0 ? refresh_override : DEFAULT_REFRESH_HZ) + 0.5);
     M.lfsr = 0x7FFF;
@@ -1460,6 +1635,7 @@ size_t gc_state_size(void)
 int gc_state_save(uint8_t *dst, size_t len)
 {
     if (len < gc_state_size()) return -1;
+    vram_need_all();
     uint32_t magic = STATE_MAGIC, sz = (uint32_t)sizeof(M);
     memcpy(dst, &magic, 4);
     memcpy(dst + 4, &sz, 4);
@@ -1480,6 +1656,7 @@ int gc_state_load(const uint8_t *src, size_t len)
     if (tmp.cart_sel >= 0 && !cart[tmp.cart_sel]) return -1;
     for (int i = 1; i <= 4; i++) if (tmp.bank_src[i] && !cart[tmp.bank_src[i] - 1]) return -1;
     M = tmp;
+    vram_lazy_reset();
     sm8500_state_load(src + 8 + sizeof(M));
     update_banks();
     return 0;
