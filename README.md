@@ -18,7 +18,10 @@ nothing in the firmware has to change.
 - **The games:** `.tgc` or `.bin` files in `/roms/gamecom/` (32 KB to 2 MB, or 1.75 MB).
   Covers go in `/covers/gamecom/`.
 - **Starting a game:** the Game.com always boots to its main menu. *Auto-start cartridge* (on by
-  default) taps CARTRIDGE automatically, about 9.5 s after power-on.
+  default) taps CARTRIDGE automatically once the menu is up.
+- **Fast boot:** the first time a game is started, the console is saved when the main menu is up
+  (`.boot` next to the game's saves). Later starts load it and skip the 9 s Tiger logo. *Forget fast
+  boot* in the menu deletes it (it is made again at the next start).
 - **The buttons:**
   - the D-pad, A and B are the Game.com's D-pad, A and B (or C and D: *A/B buttons* in the menu);
   - GAME is PAUSE;
@@ -29,7 +32,8 @@ nothing in the firmware has to change.
   palettes.
 - **Saves:** Retro-Go states (Save & Continue, Reload…), and the console's battery-backed memory
   (phone book, high scores) next to the game's other saves.
-- **The menu:** *Palette*, *A/B buttons*, *Press MENU*, *Press SOUND*, *Auto-start cartridge*.
+- **The menu:** *Palette*, *A/B buttons*, *Press MENU*, *Press SOUND*, *Auto-start cartridge*,
+  *Forget fast boot*.
 - **Speed:** with no overclocking set, the core runs the CPU at its top stock-safe clock, as the
   other external cores do.
 
