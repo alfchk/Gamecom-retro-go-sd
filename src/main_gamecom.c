@@ -576,6 +576,12 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
             run_emulated_frame();
 
         if (drawFrame) {
+            /* lcd_swap() only takes effect at the LCD's next vertical blank: until then the buffer
+               we are about to draw into is still the one on screen. Drawing into it showed half
+               old, half new pictures (parts of moving sprites missing, uneven fades). */
+            speed_busy_cycles += DWT->CYCCNT - c_start;
+            lcd_sleep_while_swap_pending();
+            c_start = DWT->CYCCNT;
             blit();
             speed_busy_cycles += DWT->CYCCNT - c_start;
             if (show_speed && speed_text[0])
