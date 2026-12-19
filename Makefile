@@ -49,9 +49,9 @@ pack: $(TARGET_BIN) $(PAD_LOGO) $(HEADER_LOGO)
 	$(V)$(ECHO) [ PACK CORE ] $(PACKED_BIN) version=$(CORE_VERSION)
 	$(V)python3 $(PACK_CORE) \
 		--elf $(TARGET_ELF) --bin $(TARGET_BIN) \
-		--system-name "Tiger Game.com" --dirname $(ROM_DIRNAME) \
+		--system-name "Tiger game.com" --dirname $(ROM_DIRNAME) \
 		--extensions "tgc bin" \
-		--core-name "Game.com" \
+		--core-name "game.com" \
 		--version "$(CORE_VERSION)" \
 		--pad-logo $(PAD_LOGO) \
 		--header-logo $(HEADER_LOGO) \
