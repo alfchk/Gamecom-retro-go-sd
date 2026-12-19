@@ -39,3 +39,42 @@ void gc_video_fit(uint16_t *dst, int pitch, const uint16_t colors[5])
         }
     }
 }
+
+/* Same size, smoothed: each 2x2 block of source pixels becomes 3x3, the middle row and column being
+   the average of their neighbours. Fine dithering (clothes, shading) then keeps its look while a
+   sprite moves, instead of its single and doubled columns trading places from one frame to the
+   next. */
+static inline uint16_t mix2(uint16_t a, uint16_t b)
+{
+    /* average of two RGB565 colours */
+    return (uint16_t)(((a ^ b) & 0xF7DEu) >> 1) + (a & b);
+}
+
+void gc_video_fit_smooth(uint16_t *dst, int pitch, const uint16_t colors[5])
+{
+    uint8_t pens[4];
+    const uint8_t *vram = gc_screen(pens);
+    if (!vram) {
+        for (int y = 0; y < 240; y++)
+            for (int x = 0; x < 300; x++) dst[y * pitch + x] = colors[4];
+        return;
+    }
+    const uint16_t c[4] = { colors[pens[0]], colors[pens[1]], colors[pens[2]], colors[pens[3]] };
+    for (int k = 0; k < GC_SCREEN_W / 2; k++) {
+        const uint8_t *c0 = vram + 40 * (2 * k), *c1 = c0 + 40;   /* columns 2k and 2k+1 */
+        uint16_t *d = dst + 3 * k;
+        for (int i = 0; i < 40; i++) {
+            uint8_t p = c0[i], q = c1[i];
+            for (int h = 0; h < 2; h++) {   /* source rows 4i+2h and 4i+2h+1 */
+                int sh = 6 - 4 * h;
+                uint16_t a = c[(p >> sh) & 3], b = c[(q >> sh) & 3];
+                uint16_t e = c[(p >> (sh - 2)) & 3], f = c[(q >> (sh - 2)) & 3];
+                uint16_t ab = mix2(a, b), ef = mix2(e, f);
+                uint16_t *r = d + (6 * i + 3 * h) * pitch;
+                r[0] = a;           r[1] = ab;            r[2] = b;            r += pitch;
+                r[0] = mix2(a, e);  r[1] = mix2(ab, ef);  r[2] = mix2(b, f);   r += pitch;
+                r[0] = e;           r[1] = ef;            r[2] = f;
+            }
+        }
+    }
+}

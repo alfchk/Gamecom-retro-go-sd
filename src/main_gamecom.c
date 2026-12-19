@@ -136,6 +136,16 @@ static void render_frame(void)
     draw_cursor(gc_frame, GC_SCREEN_W, GC_SCREEN_W, GC_SCREEN_H, cursor_x, cursor_y, 4);
 }
 
+/* lcd_swap() only switches buffers at the LCD's next vertical blank. Until then the "active"
+   buffer is still the one on screen, and drawing into it shows torn pictures and stray lines.
+   Busy-wait (no WFI) with a timeout of one LCD frame, as the Laserdisc core does. */
+static void lcd_wait_swap_done(void)
+{
+    uint32_t t0 = DWT->CYCCNT;
+    const uint32_t limit = 7000000u;   /* about one 50 Hz frame at 340 MHz */
+    while (lcd_is_swap_pending() && DWT->CYCCNT - t0 < limit) { }
+}
+
 /* Draw the current Game.com frame on the LCD buffer being prepared */
 static void blit_emulator(void)
 {
@@ -145,8 +155,12 @@ static void blit_emulator(void)
     switch (odroid_display_get_scaling_mode()) {
     case ODROID_DISPLAY_SCALING_OFF:
         /* 1:1, centred */
+        /* only the border around the picture: clearing the whole buffer and drawing again
+           shows white bands if the LCD ever reads the buffer meanwhile */
         render_frame();
-        for (int i = 0; i < GW_LCD_WIDTH * GW_LCD_HEIGHT; i++) dest[i] = border;
+        for (int y = 0; y < GW_LCD_HEIGHT; y++)
+            for (int x = 0; x < GW_LCD_WIDTH; x++)
+                if (y < 40 || y >= 200 || x < 60 || x >= 260) dest[y * GW_LCD_WIDTH + x] = border;
         screen_blit_nn(GC_SCREEN_W, GC_SCREEN_H);
         break;
     case ODROID_DISPLAY_SCALING_FULL:
@@ -164,7 +178,10 @@ static void blit_emulator(void)
                 dest[y * GW_LCD_WIDTH + x] = border;
                 dest[y * GW_LCD_WIDTH + GW_LCD_WIDTH - 1 - x] = border;
             }
-        gc_video_fit(dest + 10, GW_LCD_WIDTH, palettes[palette_index]);
+        if (odroid_display_get_filter_mode() != ODROID_DISPLAY_FILTER_OFF)
+            gc_video_fit_smooth(dest + 10, GW_LCD_WIDTH, palettes[palette_index]);
+        else
+            gc_video_fit(dest + 10, GW_LCD_WIDTH, palettes[palette_index]);
         draw_cursor(dest + 10, GW_LCD_WIDTH, 300, 240, cursor_x * 3 / 2, cursor_y * 3 / 2, 6);
         break;
     }
@@ -580,7 +597,7 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
                we are about to draw into is still the one on screen. Drawing into it showed half
                old, half new pictures (parts of moving sprites missing, uneven fades). */
             speed_busy_cycles += DWT->CYCCNT - c_start;
-            lcd_sleep_while_swap_pending();
+            lcd_wait_swap_done();
             c_start = DWT->CYCCNT;
             blit();
             speed_busy_cycles += DWT->CYCCNT - c_start;
