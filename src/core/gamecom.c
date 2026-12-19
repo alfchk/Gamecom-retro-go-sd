@@ -440,8 +440,25 @@ static int8_t        blit_current[2] = { -1, -1 };    /* the result the page hol
 static uint8_t       blit_victim[2];
 static int deferred_blits = 1;
 static void vram_page_touch(int p);
+static void vram_page_need(int p);
 static void vram_need_all(void);
 static void vram_lazy_reset(void);
+
+/* Picture shown by the LCD. Some games draw straight into the page on screen, as fast as they can:
+   Fighters MegaMix's intro wipes four bands of 19 lines (0, 116, 135, 141) and draws the fighter
+   again about 8 times per LCD frame. The page at the end of a frame is then often caught between
+   the wipe and the drawing: bands of the picture missing (the fighters' legs), white lines in 1:1.
+   The real LCD's slow response never shows those instants. So when drawing into the page on screen
+   starts again after a pause (DRAW_GAP cycles), the finished picture is kept, and it is the one
+   shown while the game is in the middle of drawing; once the game has stopped drawing for
+   DRAW_GAP cycles the page itself is shown. */
+#define DRAW_GAP 3000u
+static uint8_t        shown_buf[0x2000];
+static const uint8_t *shown_pic;        /* NULL: none */
+static int            shown_page_of_pic = -1;
+static uint32_t       shown_frame;      /* ST.frames when kept */
+static uint64_t       last_draw[2];     /* ST.cycles of the last write to each page */
+static void draw_event(int p);
 
 static uint8_t bus_read(uint16_t a)
 {
@@ -491,6 +508,7 @@ void bus_write(uint16_t a, uint8_t d)
     }
     if (a >= 0xA000 && a < 0xE000) {
         int p = (a >= 0xC000);
+        draw_event(p);
         if (blit_pending[p].n | (blit_current[p] >= 0)) vram_page_touch(p);
         M.vram[a - 0xA000] = d; vram_dirty = 1; return;
     }
@@ -770,8 +788,37 @@ static void vram_page_touch(int p)
 }
 
 static void vram_need_all(void) { vram_page_need(0); vram_page_need(1); }
+
+static void draw_event(int p)
+{
+    if (p != ((M.ram[R_LCDC] & 0x40) ? 1 : 0)) return;   /* page not on screen */
+    uint64_t now = ST.cycles;
+    if (now - last_draw[p] >= DRAW_GAP) {
+        /* the game starts drawing again: what the page holds is its finished picture */
+        vram_page_need(p);
+        memcpy(shown_buf, &M.vram[p ? 0x2000 : 0], 0x2000);
+        shown_pic = shown_buf;
+        shown_page_of_pic = p;
+        shown_frame = ST.frames;
+    }
+    last_draw[p] = now;
+}
+
+/* the page to show (see DRAW_GAP) */
+static const uint8_t *display_page(void)
+{
+    int p = (M.ram[R_LCDC] & 0x40) ? 1 : 0;
+    if (shown_pic && shown_page_of_pic == p && ST.frames - shown_frame <= 2 &&
+        ST.cycles - last_draw[p] < DRAW_GAP)
+        return shown_pic;
+    vram_page_need(p);
+    return &M.vram[p ? 0x2000 : 0];
+}
+
 static void vram_lazy_reset(void)
 {
+    shown_pic = NULL; shown_page_of_pic = -1;
+    last_draw[0] = last_draw[1] = 0;
     for (int p = 0; p < 2; p++) {
         blit_pending[p].n = 0;
         blit_current[p] = -1;
@@ -796,6 +843,7 @@ static void handle_dma(void)
     const int overwrite = r.dmc & 1;
     const int fill = ((pal ^ (pal >> 2)) & 0x3F) == 0 && ((pal ^ (pal >> 4)) & 0x0F) == 0;
     int recorded = 0;
+    if (mode != 0x06) draw_event(dp);
     if (deferred_blits && mode != 0x06) {
         /* a whole rectangle from the top of the page, one shade whatever the source */
         const uint32_t rect = (uint32_t)(r.dmdy + 1) * w;
@@ -1129,8 +1177,7 @@ static void render_frame(void)
         { 4, 3, 2, 0 }, { 4, 3, 1, 0 }, { 4, 3, 1, 0 }, { 4, 2, 1, 0 }
     };
     const uint8_t *pal = pals[(M.ram[R_LCDC] >> 4) & 3];
-    vram_need_all();
-    const uint8_t *page = &M.vram[(M.ram[R_LCDC] & 0x40) ? 0x2000 : 0];
+    const uint8_t *page = display_page();
     /* VRAM is column-major: each of the 200 columns is 40 bytes = 160 pixels, MSB first */
     for (int x = 0; x < GC_SCREEN_W; x++) {
         const uint8_t *col = page + 40 * x;
@@ -1158,11 +1205,10 @@ static const uint8_t *lcd_pens(void)
 
 const uint8_t *gc_screen(uint8_t pens[4])
 {
-    vram_need_all();
     const uint8_t *pen = lcd_pens();
     if (!pen) return NULL;
     for (int i = 0; i < 4; i++) pens[i] = pen[i];
-    return &M.vram[(M.ram[R_LCDC] & 0x40) ? 0x2000 : 0];
+    return display_page();
 }
 
 uint8_t gc_pixel_pen(int x, int y)
@@ -1186,7 +1232,7 @@ void gc_render_rgb565(uint16_t *dst, int pitch, const uint16_t colors[5])
         return;
     }
     const uint16_t c[4] = { colors[pen[0]], colors[pen[1]], colors[pen[2]], colors[pen[3]] };
-    const uint8_t *page = &M.vram[(M.ram[R_LCDC] & 0x40) ? 0x2000 : 0];
+    const uint8_t *page = display_page();
     /* VRAM is column-major: 40 bytes per column, 4 pixels per byte, MSB first */
     for (int x = 0; x < GC_SCREEN_W; x++) {
         const uint8_t *col = page + 40 * x;

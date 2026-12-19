@@ -5,8 +5,8 @@ A Tiger Game.com core for Retro-Go SD, based on
 Game.com driver. It is a standalone core: the firmware loads `gamecom.bin` from the SD card,
 nothing in the firmware has to change.
 
-> **Status: early.** It runs on the Game & Watch: games start and play, but the intro videos and the
-> Tiger logo at power-on are slow, and the sound can crackle when the console cannot keep up.
+> **Status: early.** It runs on the Game & Watch at full speed: games start and play. Some screens
+> are slow on the real Game.com too (see [The screen](#the-screen)).
 
 ## Usage
 
@@ -69,16 +69,31 @@ has about the same instruction count):
 | Fighters MegaMix | | ~235 M |
 | Monopoly | | ~258 M |
 
-The Game & Watch CPU runs at 280 MHz (more with overclocking). If it executes about one instruction
-per cycle, most games should run at full speed, while Fighters MegaMix and Monopoly would be at the
-limit. This is an estimate, not a measurement on the console.
+Measured on the console (*Show speed*, CPU at 340 MHz): the intro of Fighters MegaMix, one of the
+heaviest scenes, uses about 67% of the CPU at full speed (49 Game.com frames per second); its title
+screen about 43%.
+
+## The screen
+
+Some games draw straight into the page on screen, as fast as they can. The intro of Fighters
+MegaMix wipes four bands of 19 lines and draws the fighter again about 8 times per frame: the page
+at the end of a frame was often caught between the wipe and the drawing, so parts of the fighters'
+legs went missing, and white lines showed in 1:1. The real LCD is far too slow to ever show those
+instants. The core now keeps the last finished picture: when a game starts drawing again into the
+page on screen after a pause, what the page held is the picture shown while the drawing goes on;
+once the game stops drawing, the page itself is shown. The emulation itself is unchanged.
+
+The SEGA screen of Fighters MegaMix changes only every 10 to 20 frames: the game decompresses each
+picture with the CPU into the hidden page (about 10,000 cycles per column of pixels), then shows
+it. That is the game's own pace at the Game.com's 4.9152 MHz clock, not a slowdown of the core.
 
 ## Verification
 
 Against the original nugget-tgc core, on a PC:
 
 - **27 cartridge dumps:** BIOS boot, automatic CARTRIDGE tap, then one minute of scripted play each.
-  The whole machine state and the screen are identical after every one of 3000 frames.
+  The whole machine state is identical after every one of 3000 frames, and so is the screen (except
+  where the last finished picture is now shown, see [The screen](#the-screen)).
 - **Differential fuzzing:** random firmware, cartridges and inputs, with idle, timer and blitter
   stress runs. Identical state after every frame.
 - **Sound:** computed to the cycle instead of per instruction, and in fixed point, so the samples
@@ -97,3 +112,16 @@ Against the original nugget-tgc core, on a PC:
   nugget-tgc's frontend.
 - `gamecom.ld`: the SDK's link script plus the ITCM segment.
 - `sdk/`: the Retro-Go SD external core SDK (see `SDK_VERSION`).
+
+---
+
+## Credits and licences
+
+- Author: **alfchk**.
+- Thanks to **sylverb** for [Game & Watch Retro-Go SD](https://github.com/sylverb/game-and-watch-retro-go-sd), the firmware
+  and the core/homebrew template (MIT) this core is built on.
+- Thanks to **julenvitoria** for [ScummVM for Game & Watch (Retro-Go SD)](https://github.com/julenvitoria/scummvm-retro-go-sd).
+- Thanks to the **nugget-tgc** project ([github.com/eastcoastprojects/nugget-tgc](https://github.com/eastcoastprojects/nugget-tgc)),
+  the emulator this core is made from (BSD-3-Clause), and to **Wilbert Pol** and **Robbbert** for MAME's Game.com
+  driver and SM8500 core it comes from.
+- The Game.com firmware and games belong to their respective owners and are not distributed here.

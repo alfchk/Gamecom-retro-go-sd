@@ -9,7 +9,8 @@ Wilbert Pol and Robbbert. Only `src/core` is used here; the SDL frontend is not 
 Emulation is unchanged. Two checks, both against upstream:
 
 - **27 real cartridges** (BIOS boot, automatic CARTRIDGE tap, then one minute of scripted play):
-  the full machine state and the screen are bit-identical after every one of 3000 frames.
+  the full machine state is bit-identical after every one of 3000 frames (and so was the screen
+  before "Shown picture" below).
 - **Differential fuzzing**: random firmware, cartridges and inputs (260 runs of 300 to 1000 frames,
   99% of the CPU opcode handlers covered, with idle, timer and blitter stress runs): bit-identical
   state after every frame.
@@ -54,6 +55,10 @@ What changed:
   matches the hardware's byte order.
 - **ROMs read in place**: `gc_load_bios_rom` and `gc_load_cart_rom` take pointers (memory-mapped
   flash); nothing is copied or mirrored into RAM. Small cartridges are mirrored by masking.
+- **Shown picture**: `gc_screen` and `gc_render_rgb565` give the last finished picture while a game
+  is drawing into the page on screen (it is kept when drawing starts again after 3000 cycles without
+  any); the page itself otherwise. Fighters MegaMix wipes and redraws its intro several times a
+  frame: the end of a frame often fell between the two. The machine state is not affected.
 - **Smaller buffers**: `GC_AUDIO_RING`, `GC_SERIAL_RX_RING`, `TGC_NO_FRAMEBUF` (render with
   `gc_render_rgb565`), `TGC_NO_FILEIO` (no stdio/zip loaders).
 
