@@ -18,10 +18,7 @@ nothing in the firmware has to change.
 - **The games:** `.tgc` or `.bin` files in `/roms/gamecom/` (32 KB to 2 MB, or 1.75 MB).
   Covers go in `/covers/gamecom/`.
 - **Starting a game:** the Game.com always boots to its main menu. *Auto-start cartridge* (on by
-  default) taps CARTRIDGE automatically once the menu is up.
-- **Fast boot:** the first time a game is started, the console is saved when the main menu is up
-  (`.boot` next to the game's saves). Later starts load it and skip the 9 s Tiger logo. *Forget fast
-  boot* in the menu deletes it (it is made again at the next start).
+  default) taps CARTRIDGE automatically, about 9.5 s after power-on.
 - **The buttons:**
   - the D-pad, A and B are the Game.com's D-pad, A and B (or C and D: *A/B buttons* in the menu);
   - GAME is PAUSE;
@@ -32,8 +29,7 @@ nothing in the firmware has to change.
   palettes.
 - **Saves:** Retro-Go states (Save & Continue, Reload…), and the console's battery-backed memory
   (phone book, high scores) next to the game's other saves.
-- **The menu:** *Palette*, *A/B buttons*, *Press MENU*, *Press SOUND*, *Auto-start cartridge*,
-  *Forget fast boot*.
+- **The menu:** *Palette*, *A/B buttons*, *Press MENU*, *Press SOUND*, *Auto-start cartridge*.
 - **Speed:** with no overclocking set, the core runs the CPU at its top stock-safe clock, as the
   other external cores do.
 
@@ -43,13 +39,16 @@ The core is nugget-tgc's, made faster for the console's Cortex-M7 without changi
 
 - the emulated SM8500 CPU, its bus, the blitter and the sound run from ITCM;
 - the CPU calls the bus directly and reads its control registers straight from I/O RAM, and the
-  register bank is only copied when it changes;
+  register bank is only copied when it changes; the CPU step is inlined into the frame loop;
+- whether an interrupt can be taken is only worked out again when IE0/IE1/IR0/IR1, the I flag or
+  the interrupt level change;
 - timers, sound and the LCD counter are brought up to date only at their next event, or when the
   game touches their registers; while the CPU is halted, time jumps to the next event;
 - the sound generators and the output samples are computed together in time order, to the cycle,
   so they never interrupt the CPU emulation;
 - the blitter writes 4 pixels at a time, uses `memset` for fills and `memmove` for plain copies;
-- the firmware and the cartridge are read in place from flash, nothing is copied to RAM;
+- the 256 KB firmware (which runs the Tiger logo, the menus and the system routines the games call)
+  is copied to internal RAM; the cartridge is read in place from flash;
 - the sound is mixed in fixed point;
 - the 1.5x picture is drawn straight from the Game.com's video RAM to the LCD, in one pass.
 

@@ -766,6 +766,9 @@ static void update_timers(int cycles)
 /* Sound: two 4-bit wavetable channels, a noise channel and an 8-bit DAC */
 static void sound_tick_channel(int ch)
 {
+#ifdef TGC_WHIST
+    { extern unsigned tickc[4]; tickc[ch + ((M.snd_cnt[ch] > 0x1f && (M.sgc & (ch ? 0x82 : 0x81)) != (ch ? 0x82 : 0x81)) ? 2 : 0)]++; }
+#endif
     uint16_t period_reg = ch ? M.sg1t : M.sg0t;
     uint8_t enable_mask = ch ? 0x82 : 0x81;
     if (M.snd_cnt[ch] > 0x1f) {
@@ -803,41 +806,55 @@ static inline int32_t sound_mix(void)
     return out;
 }
 
+/* A generator that has finished its waveform and is not enabled: its ticks only reload the period,
+   so they leave the output unchanged (and stay that way until SGC is written, which catches up first) */
+static inline int sound_channel_idle(int ch)
+{
+    uint8_t mask = ch ? 0x82 : 0x81;
+    return M.snd_cnt[ch] > 0x1f && (M.sgc & mask) != mask;
+}
+
 static void update_sound(int cycles)
 {
     /* The generators, the noise and the output samples are advanced together in time order: the
        mix changes exactly at each generator or noise tick, and each output sample averages the
        mix over its own cycles. So any number of cycles can be done in one call (the peripherals
        are updated lazily), and ticks need not be events. The generator and noise state comes out
-       the same as when advancing instruction by instruction. */
+       the same as when advancing instruction by instruction. Ticks that cannot change the output
+       (an idle generator, the noise when it is not mixed) do not split the averaging, and are
+       caught up in bulk. */
     uint32_t n = (uint32_t)cycles;
+    /* the registers do not change during this call (writes to them catch up first) */
+    const uint32_t noise_period = M.sg2t > 0 ? (uint32_t)M.sg2t * 2u : 0;
+    const int noise_heard = noise_period && noise_enabled && (M.sgc & 0x84) == 0x84;
     for (;;) {
         /* ticks that are due */
         for (int ch = 0; ch < 2; ch++)
-            while (M.snd_period[ch] && M.snd_acc[ch] >= M.snd_period[ch]) {
-                M.snd_acc[ch] -= M.snd_period[ch];
-                sound_tick_channel(ch);
+            if (M.snd_period[ch] && M.snd_acc[ch] >= M.snd_period[ch]) {
+                do {
+                    M.snd_acc[ch] -= M.snd_period[ch];
+                    sound_tick_channel(ch);
+                    /* idle: every further tick only sets the same period again */
+                    if (sound_channel_idle(ch) && M.snd_period[ch]) { M.snd_acc[ch] %= M.snd_period[ch]; break; }
+                } while (M.snd_period[ch] && M.snd_acc[ch] >= M.snd_period[ch]);
             }
         /* SG2 noise: undocumented, MAME leaves it silent. Simple 15-bit LFSR guess. */
-        if (M.sg2t > 0) {
-            uint32_t period = (uint32_t)M.sg2t * 2u;
-            while (M.noise_acc >= period) {
-                M.noise_acc -= period;
+        if (noise_period) {
+            while (M.noise_acc >= noise_period) {
+                M.noise_acc -= noise_period;
                 uint16_t bit = (uint16_t)((M.lfsr ^ (M.lfsr >> 1)) & 1);
                 M.lfsr = (uint16_t)((M.lfsr >> 1) | (bit << 14));
             }
         }
         if (!n) break;
 
-        /* cycles until the next tick or output sample */
+        /* cycles until the next tick that changes the output, or the next output sample */
         uint32_t seg = n;
-        for (int ch = 0; ch < 2; ch++)
-            if (M.snd_period[ch] && M.snd_period[ch] - M.snd_acc[ch] < seg) seg = M.snd_period[ch] - M.snd_acc[ch];
-        if (M.sg2t > 0) {
-            uint32_t period = (uint32_t)M.sg2t * 2u;
-            if (period - M.noise_acc < seg) seg = period - M.noise_acc;
-        }
         if (sample_need < seg) seg = sample_need;
+        for (int ch = 0; ch < 2; ch++)
+            if (M.snd_period[ch] && !sound_channel_idle(ch) && M.snd_period[ch] - M.snd_acc[ch] < seg)
+                seg = M.snd_period[ch] - M.snd_acc[ch];
+        if (noise_heard && noise_period - M.noise_acc < seg) seg = noise_period - M.noise_acc;
 
         const int32_t m = sound_mix();
         mix_sum += (int64_t)m * seg;
@@ -846,13 +863,18 @@ static void update_sound(int cycles)
         sample_need -= seg;
         M.snd_acc[0] += seg;
         M.snd_acc[1] += seg;
-        if (M.sg2t > 0) M.noise_acc += seg;
+        if (noise_period) M.noise_acc += seg;
         n -= seg;
 
         if (!sample_need) {
             sample_acc -= cpu_clock;
             sample_need = (cpu_clock - sample_acc + sample_rate - 1) / sample_rate;
-            int32_t v = mix_cycles ? (int32_t)(mix_sum / (int32_t)mix_cycles) : 0;
+            int32_t v = 0;
+            if (mix_cycles) {
+                /* 32-bit division when it fits (a 64-bit one is a library call on the Game & Watch) */
+                if (mix_sum >= INT32_MIN && mix_sum <= INT32_MAX) v = (int32_t)mix_sum / (int32_t)mix_cycles;
+                else v = (int32_t)(mix_sum / (int32_t)mix_cycles);
+            }
             mix_sum = 0; mix_cycles = 0;
             /* DC blocker: y = x - x[-1] + 0.995 * y[-1], with y kept at 8 extra bits of precision */
             dc_y = ((v - dc_x) << 8) + (int32_t)(((int64_t)dc_y * 32604) >> 15);
@@ -1020,6 +1042,14 @@ static void flush_pending(void)
     advance(n);
 }
 
+#ifdef TGC_DIRECT_BUS
+/* single translation unit: the CPU step (defined later, in sm8500.c) is inlined into this loop */
+__attribute__((always_inline)) static inline int sm8500_step_inl(void);
+#define CPU_STEP() sm8500_step_inl()
+#else
+#define CPU_STEP() sm8500_step()
+#endif
+
 void gc_run_frame(void)
 {
     if (!bios_loaded) {
@@ -1037,13 +1067,13 @@ void gc_run_frame(void)
         uint16_t tpc = sm8500_pc();
         uint8_t top = bus_read(tpc), t1 = bus_read(tpc + 1), t2 = bus_read(tpc + 2), t3 = bus_read(tpc + 3);
 #endif
-        int c = sm8500_step();
+        int c = CPU_STEP();
         if (events_dirty) { events_dirty = 0; next_event = 0; }   /* recompute below */
 #ifdef TGC_TRACE
         { extern uint32_t sm8500_stop_count; static uint32_t last; if (sm8500_stop_count != last) { last = sm8500_stop_count;
           fprintf(stderr, "STOP #%u at cycle %llu PC=%04X CKC=%02X\n", last, (unsigned long long)ST.cycles, sm8500_pc(), M.ram[0x1A]); } }
         static int trace_end = -1; if (trace_end < 0) trace_end = getenv("TGC_TRACE_END") ? atoi(getenv("TGC_TRACE_END")) : trace_on;
-        if (trace_on && (int)ST.frames >= trace_on && (int)ST.frames <= trace_end)
+        if (trace_on && (int)ST.frames + 1 >= trace_on && (int)ST.frames + 1 <= trace_end)
             fprintf(stderr, "T %04X %02X %02X %02X %02X %d %04X\n", tpc, top, t1, t2, t3, c, sm8500_pc());
 #endif
         if (c <= 0) c = 2;

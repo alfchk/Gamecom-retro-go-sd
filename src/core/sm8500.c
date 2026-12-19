@@ -108,6 +108,7 @@ static void get_sp(void)
     if (m_SYS & 0x40) m_SP |= (uint16_t)(reg_rd(0x1c) << 8);
 }
 
+
 #ifdef TGC_IO_RAM
 /* Memory accesses: the common cases (register file, internal RAM) first; I/O registers and the
    rest go through mem_writebyte_io. (Forcing these inline grows the code past the 64 KB ITCM for
@@ -144,6 +145,9 @@ MEM_INLINE void mem_writebyte(uint32_t offset, uint8_t data)
 /* The rest: I/O registers (with their side effects), VRAM, extended RAM */
 static __attribute__((noinline)) void mem_writebyte_io(uint32_t offset, uint8_t data)
 {
+#ifdef TGC_WHIST
+    { extern unsigned whist[0x10000]; whist[offset]++; }
+#endif
 #ifndef TGC_IO_RAM
     if (offset < 0x10)
         m_register_ram[offset + (m_PS0 & 0xF8)] = data;
@@ -168,8 +172,12 @@ static __attribute__((noinline)) void mem_writebyte_io(uint32_t offset, uint8_t 
            instruction. */
         if ((int)(data & 0xF8) != mirror_bank) {
             mirror_bank = data & 0xF8;
+#ifdef TGC_IO_RAM
+            memcpy(&TGC_IO_RAM[0], &m_register_ram[mirror_bank], 16);
+#else
             for (int i = 0; i < 16; i++)
                 bus_write((uint16_t)i, mem_readbyte((uint32_t)i));
+#endif
         }
         break;
     case 0x1f: m_PS1 = data; break;
@@ -259,22 +267,51 @@ static const struct { uint8_t reg, bit; uint16_t vector; uint8_t level; uint8_t 
     { 0x13, 2, 0x101A, 2, SM8500_PIO_INT  },
 };
 
-static void process_interrupts(void)
+/* The last request state for which nothing could be taken. A masked request can stay latched for a
+   long time (e.g. while a lower-priority handler runs), and the answer only depends on IE0, IE1,
+   IR0, IR1, the I flag and the current level, so it is not worked out again until one changes. */
+static uint32_t irq_none_key = 0xFFFFFFFFu;
+static uint8_t  irq_none_key2 = 0xFF;
+
+static void process_interrupts_slow(uint32_t key, uint8_t key2);
+
+__attribute__((always_inline)) static inline void process_interrupts(void)
+{
+#ifdef TGC_IO_RAM
+    uint32_t key;
+    memcpy(&key, &TGC_IO_RAM[0x10], 4);   /* IE0 IE1 IR0 IR1 */
+    if (!(key >> 16) && !m_IFLAGS) return;
+    if (m_IFLAGS) { process_interrupts_slow(0xFFFFFFFFu, 0xFF); return; }
+    uint16_t ps;
+    memcpy(&ps, &TGC_IO_RAM[0x1e], 2);   /* PS0 PS1 */
+    uint8_t key2 = (uint8_t)(((ps >> 5) & 8) | (ps & 7));   /* I flag (PS1 bit 0) and the level */
+#else
+    if (m_IFLAGS) { process_interrupts_slow(0xFFFFFFFFu, 0xFF); return; }
+    uint8_t ir0 = reg_rd(0x12), ir1 = reg_rd(0x13);
+    if (!(ir0 | ir1)) return;
+    uint32_t key = (uint32_t)reg_rd(0x10) | ((uint32_t)reg_rd(0x11) << 8) | ((uint32_t)ir0 << 16) | ((uint32_t)ir1 << 24);
+    uint8_t key2 = (uint8_t)(((reg_rd(0x1f) & FLAG_I) ? 8 : 0) | (reg_rd(0x1e) & 7));
+#endif
+    if (key == irq_none_key && key2 == irq_none_key2) return;
+    process_interrupts_slow(key, key2);
+}
+
+static int take_pending_interrupt(void)
 {
     /* Non-maskable sources */
     if (m_IFLAGS) {
         m_halted = 0;
-        if (m_IFLAGS & (1 << SM8500_ILL_INT)) { m_IFLAGS &= (uint16_t)~(1 << SM8500_ILL_INT); take_interrupt(0x101E); sm8500_irq_taken[SM8500_ILL_INT]++; return; }
-        if (m_IFLAGS & (1 << SM8500_NMI_INT)) { m_IFLAGS &= (uint16_t)~(1 << SM8500_NMI_INT); take_interrupt(0x101E); sm8500_irq_taken[SM8500_NMI_INT]++; return; }
-        if (m_IFLAGS & (1 << SM8500_WDT_INT)) { m_IFLAGS &= (uint16_t)~(1 << SM8500_WDT_INT); take_interrupt(0x101C); sm8500_irq_taken[SM8500_WDT_INT]++; return; }
+        if (m_IFLAGS & (1 << SM8500_ILL_INT)) { m_IFLAGS &= (uint16_t)~(1 << SM8500_ILL_INT); take_interrupt(0x101E); sm8500_irq_taken[SM8500_ILL_INT]++; return 1; }
+        if (m_IFLAGS & (1 << SM8500_NMI_INT)) { m_IFLAGS &= (uint16_t)~(1 << SM8500_NMI_INT); take_interrupt(0x101E); sm8500_irq_taken[SM8500_NMI_INT]++; return 1; }
+        if (m_IFLAGS & (1 << SM8500_WDT_INT)) { m_IFLAGS &= (uint16_t)~(1 << SM8500_WDT_INT); take_interrupt(0x101C); sm8500_irq_taken[SM8500_WDT_INT]++; return 1; }
     }
     uint8_t ir0 = reg_rd(0x12), ir1 = reg_rd(0x13);
-    if (!(ir0 | ir1)) return;
+    if (!(ir0 | ir1)) return 0;
     uint8_t ps1 = reg_rd(0x1f);
-    if (!(ps1 & FLAG_I)) return;
+    if (!(ps1 & FLAG_I)) return 0;
     uint8_t ie0 = reg_rd(0x10), ie1 = reg_rd(0x11), lvl = reg_rd(0x1e) & 7;
     /* nothing both requested and enabled (a masked request can stay latched for a long time) */
-    if (!((ir0 & ie0) | (ir1 & ie1))) return;
+    if (!((ir0 & ie0) | (ir1 & ie1))) return 0;
     for (int i = 0; i < 8; i++) {
         uint8_t ir = irq_src[i].reg == 0x12 ? ir0 : ir1;
         uint8_t ie = irq_src[i].reg == 0x12 ? ie0 : ie1;
@@ -286,12 +323,24 @@ static void process_interrupts(void)
             m_halted = 0;
             take_interrupt(irq_src[i].vector);
             sm8500_irq_taken[irq_src[i].line]++;
-            return;   /* one interrupt per instruction boundary */
+            return 1;   /* one interrupt per instruction boundary */
         }
     }
+    return 0;
 }
 
+static __attribute__((noinline)) void process_interrupts_slow(uint32_t key, uint8_t key2)
+{
+    if (!take_pending_interrupt()) { irq_none_key = key; irq_none_key2 = key2; }
+}
+
+#ifdef TGC_DIRECT_BUS
+__attribute__((always_inline)) static inline int sm8500_step_inl(void);
+int sm8500_step(void) { return sm8500_step_inl(); }
+__attribute__((always_inline)) static inline int sm8500_step_inl(void)
+#else
 int sm8500_step(void)
+#endif
 {
     int mycycles = 0;
     uint8_t  r1, r2;
@@ -327,7 +376,8 @@ int sm8500_step(void)
         reg_wr(0x1e, m_PS0);
         if ((int)(m_PS0 & 0xF8) != mirror_bank) {
             mirror_bank = m_PS0 & 0xF8;
-            for (int i = 0; i < 16; i++) bus_write((uint16_t)i, mem_readbyte((uint32_t)i));
+            /* 0000-000F has no bus side effects: copy the new bank straight into the mirror */
+            memcpy(&TGC_IO_RAM[0], &m_register_ram[mirror_bank], 16);
         }
 #else
         mem_writebyte(0x1e, m_PS0);

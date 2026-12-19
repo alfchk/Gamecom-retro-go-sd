@@ -93,13 +93,6 @@ static bool     autostart_enabled = true;
 static uint32_t buttons_from_pad;
 static bool     stylus_from_pad;
 
-/* Fast boot: the firmware always boots the same way (Tiger logo, then the main menu, about 10 s).
-   The first time a game is started, the whole machine is saved when the menu is up, next to the
-   game's saves (<sram path>.boot); later starts load it and skip the boot. */
-static bool boot_cache_done;
-static int  menu_frames;
-static int  emulated_frames;
-
 /* Battery-backed RAM (phone book, calendar, high scores) as last loaded or saved */
 static uint8_t  xram_saved[0x2000];
 
@@ -256,60 +249,6 @@ static void gc_sram_save(void)
     free(path);
 }
 
-static char *boot_cache_path(void)
-{
-    char *sram = odroid_system_get_path(ODROID_PATH_SAVE_SRAM, ACTIVE_FILE->path);
-    size_t n = strlen(sram);
-    char *path = malloc(n + 6);
-    if (path) { memcpy(path, sram, n); memcpy(path + n, ".boot", 6); }
-    free(sram);
-    return path;
-}
-
-/* Load the saved boot, if any. The battery-backed RAM then comes from its own file, which is newer. */
-static bool boot_cache_load(void)
-{
-    size_t size = gc_state_size();
-    uint8_t *data = (uint8_t *)gc_frame;   /* scratch: gc_frame is redrawn before it is shown */
-    char *path = boot_cache_path();
-    if (!path || size > sizeof(gc_frame)) { free(path); return false; }
-    FILE *f = fopen(path, "rb");
-    free(path);
-    if (!f) return false;
-    size_t n = fread(data, 1, size, f);
-    fclose(f);
-    if (n != size || gc_state_load(data, size) != 0) return false;
-    gc_sram_load();
-    printf("gamecom: fast boot\n");
-    return true;
-}
-
-static void boot_cache_save(void)
-{
-    size_t size = gc_state_size();
-    uint8_t *data = (uint8_t *)gc_frame;
-    char *path = boot_cache_path();
-    if (path && size <= sizeof(gc_frame) && gc_state_save(data, size) == 0) {
-        FILE *f = fopen(path, "wb");
-        if (f) {
-            size_t n = fwrite(data, 1, size, f);
-            fclose(f);
-            printf("gamecom: boot saved (%u bytes)\n", (unsigned)n);
-        }
-    }
-    free(path);
-}
-
-static bool boot_cache_forget_cb(odroid_dialog_choice_t *option, odroid_dialog_event_t event, uint32_t repeat)
-{
-    if (event == ODROID_DIALOG_ENTER) {
-        char *path = boot_cache_path();
-        if (path) { remove(path); free(path); }
-        strcpy(option->value, "done");
-    }
-    return false;
-}
-
 static void Shutdown(void)
 {
     gc_sram_save();
@@ -410,17 +349,6 @@ static void run_emulated_frame(void)
         gc_set_stylus(cursor_x, cursor_y, stylus_from_pad);
 
     gc_run_frame();
-    emulated_frames++;
-
-    /* first boot of this game: save it once the main menu has been up for 3 frames */
-    if (!boot_cache_done) {
-        if (emulated_frames > 3000) boot_cache_done = true;   /* no menu: give up */
-        else if (gc_autostart_menu_visible()) {
-            if (++menu_frames >= 3) { boot_cache_save(); boot_cache_done = true; }
-        } else {
-            menu_frames = 0;
-        }
-    }
 
     size_t room = sizeof(audio_acc) / sizeof(audio_acc[0]) - (size_t)audio_fill;
     audio_fill += (int)gc_read_audio(&audio_acc[audio_fill], room);
@@ -481,8 +409,21 @@ static bool load_firmware(void)
     fclose(f);
     if (n != sizeof(irom) || extra != EOF) return false;
 
+    /* The BIOS runs most of the time (the Tiger logo, the menus, the sound and system routines the
+       games call): keep it in internal RAM, which is much faster than the flash cache. */
     uint32_t kernel_size = 0;
-    const uint8_t *kernel = odroid_overlay_cache_file_in_flash(GC_BIOS_EXTERNAL, &kernel_size, false);
+    const uint8_t *kernel = NULL;
+    if (ram_get_free_size() >= GC_KERNEL_SIZE + 32 * 1024) {
+        uint8_t *buf = ram_malloc(GC_KERNEL_SIZE);
+        FILE *k = buf ? fopen(GC_BIOS_EXTERNAL, "rb") : NULL;
+        if (k) {
+            size_t got = fread(buf, 1, GC_KERNEL_SIZE, k);
+            int more = fgetc(k);
+            fclose(k);
+            if (got == GC_KERNEL_SIZE && more == EOF) { kernel = buf; kernel_size = GC_KERNEL_SIZE; }
+        }
+    }
+    if (!kernel) kernel = odroid_overlay_cache_file_in_flash(GC_BIOS_EXTERNAL, &kernel_size, false);
     if (!kernel || kernel_size != GC_KERNEL_SIZE) return false;
 
     if (gc_load_bios_rom(irom, kernel, kernel_size, err, sizeof(err)) != 0) {
@@ -511,7 +452,6 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
     char palette_value[16];
     char ab_value[16];
     char autostart_value[16];
-    char forget_value[8] = "";
     odroid_gamepad_state_t joystick;
     odroid_dialog_choice_t options[] = {
         {100, "Palette", palette_value, 1, &palette_update_cb},
@@ -519,7 +459,6 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
         {102, "Press MENU", "", 1, &press_menu_cb},
         {103, "Press SOUND", "", 1, &press_sound_cb},
         {104, "Auto-start cartridge", autostart_value, 1, &autostart_update_cb},
-        {105, "Forget fast boot", forget_value, 1, &boot_cache_forget_cb},
         ODROID_DIALOG_CHOICE_LAST
     };
 
@@ -553,8 +492,6 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
 
     gc_sram_load();
     gc_reset();
-    /* a saved state replaces the boot; otherwise use or make the fast boot */
-    boot_cache_done = load_state ? true : boot_cache_load();
     gc_autostart_arm(autostart_enabled);
 
     audio_start_playing(GC_AUDIO_LEN);

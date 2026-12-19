@@ -104,8 +104,6 @@ void gc_autostart_arm(int enabled)
     frames = count = 0;
 }
 
-int gc_autostart_menu_visible(void) { return menu_visible(); }
-
 int gc_autostart_active(void) { return state == AS_WATCH || state == AS_SETTLE || state == AS_TAP; }
 
 int gc_autostart_frame(int *x, int *y)
