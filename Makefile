@@ -17,6 +17,7 @@ ROM_DIRNAME := gamecom
 CORE_C_SOURCES := \
 src/main_gamecom.c \
 src/gc_autostart.c \
+src/gc_video.c \
 src/core/tgc_core.c
 
 CORE_C_INCLUDES := -Isrc -Isrc/core

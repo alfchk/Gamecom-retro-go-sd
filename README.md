@@ -5,8 +5,8 @@ A Tiger Game.com core for Retro-Go SD, based on
 Game.com driver. It is a standalone core: the firmware loads `gamecom.bin` from the SD card,
 nothing in the firmware has to change.
 
-> **Status: first build, untested on the console.** It compiles and links, but has not run on a
-> Game & Watch yet. The emulation core is verified on a PC (see *Verification*).
+> **Status: early.** It runs on the Game & Watch: games start and play, but the intro videos and the
+> Tiger logo at power-on are slow, and the sound can crackle when the console cannot keep up.
 
 ## Usage
 
@@ -42,9 +42,12 @@ The core is nugget-tgc's, made faster for the console's Cortex-M7 without changi
   register bank is only copied when it changes;
 - timers, sound and the LCD counter are brought up to date only at their next event, or when the
   game touches their registers; while the CPU is halted, time jumps to the next event;
+- the sound generators and the output samples are computed together in time order, to the cycle,
+  so they never interrupt the CPU emulation;
 - the blitter writes 4 pixels at a time, uses `memset` for fills and `memmove` for plain copies;
 - the firmware and the cartridge are read in place from flash, nothing is copied to RAM;
-- the sound is mixed in fixed point.
+- the sound is mixed in fixed point;
+- the 1.5x picture is drawn straight from the Game.com's video RAM to the LCD, in one pass.
 
 Cost while playing, in instructions per emulated second, measured on a PC with clang (the ARM build
 has about the same instruction count):
@@ -66,8 +69,9 @@ Against the original nugget-tgc core, on a PC:
 - **27 cartridge dumps:** BIOS boot, automatic CARTRIDGE tap, then one minute of scripted play each.
   The whole machine state and the screen are identical after every one of 3000 frames.
 - **Differential fuzzing:** random firmware, cartridges and inputs, with idle, timer and blitter
-  stress runs. Identical state after every frame; sound within 5/32768 (fixed point instead of
-  `double`).
+  stress runs. Identical state after every frame.
+- **Sound:** computed to the cycle instead of per instruction, and in fixed point, so the samples
+  differ slightly from nugget-tgc's (on average by 5/32768).
 
 ## Building
 

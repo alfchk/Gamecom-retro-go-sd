@@ -1,6 +1,6 @@
 /*
  * Tiger Game.com core: sdk/ld/core_ram_emu.ld plus an ITCM segment for the hot code
- * (tgc_core.o: the SM8500 CPU, the bus, the blitter and the sound).
+ * (tgc_core.o: the SM8500 CPU, the bus, the blitter and the sound; gc_video.o: the picture).
  */
 INCLUDE gnw_ram_emu.ld
 INCLUDE gnw_itcm_core.ld
@@ -28,6 +28,7 @@ SECTIONS
   .core_itcm __ITCM_CORE_START__ :
   {
     *tgc_core.o(.text*)
+    *gc_video.o(.text*)           /* the 1.5x picture, once per displayed frame */
     . = ALIGN(4);
   } >ITCM :itcm
   __CORE_ITCM_CODE_END__ = .;

@@ -75,6 +75,9 @@ const uint8_t *gc_framebuffer(void);
    pitch is in pixels; colors[pen] gives the color of each pen 0..4 (0 = darkest).
    Call right after gc_run_frame. With TGC_NO_FRAMEBUF defined, gc_framebuffer returns NULL. */
 void gc_render_rgb565(uint16_t *dst, int pitch, const uint16_t colors[5]);
+/* The video RAM page shown now (200 columns of 40 bytes, 4 pixels per byte, MSB = top pixel), and
+   the pen (0..4) of each 2-bit pixel value; NULL when the LCD is off (everything is pen 4). */
+const uint8_t *gc_screen(uint8_t pens[4]);
 /* Pen (0..4) of one pixel of the current frame, read straight from video RAM */
 uint8_t gc_pixel_pen(int x, int y);
 /* Emulated refresh rate in Hz (depends on LCD registers the game programs). */

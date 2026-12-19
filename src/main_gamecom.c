@@ -44,6 +44,7 @@
 
 #include "gamecom.h"
 #include "gc_autostart.h"
+#include "gc_video.h"
 
 int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot);
 
@@ -56,7 +57,7 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
 #define GC_IROM_SIZE      4096
 #define GC_KERNEL_SIZE    0x40000
 
-/* One Game.com frame in RGB565, scaled to the LCD by blit_emulator() */
+/* One Game.com frame in RGB565 for the 1:1 and full-screen modes (1.5x draws straight to the LCD) */
 static uint16_t gc_frame[GC_SCREEN_W * GC_SCREEN_H];
 
 /* Audio produced by the core, waiting to be played: at most one LCD frame's worth plus one
@@ -96,15 +97,16 @@ static bool     stylus_from_pad;
 static uint8_t  xram_saved[0x2000];
 
 /* ------------------------------------------------------------------ */
-static void draw_cursor(uint16_t *fb)
+/* Stylus cursor: a small crosshair, inverted so it shows on every shade. (cx, cy) is the cursor on
+   an image of w x h pixels at fb with the given pitch; arm is the half-length of each arm. */
+static void draw_cursor(uint16_t *fb, int pitch, int w, int h, int cx, int cy, int arm)
 {
     if (!stylus_mode) return;
-    /* small crosshair, inverted so it shows on every shade */
-    for (int d = -4; d <= 4; d++) {
-        int x = cursor_x + d, y = cursor_y + d;
+    for (int d = -arm; d <= arm; d++) {
+        int x = cx + d, y = cy + d;
         if (d == 0) continue;
-        if (x >= 0 && x < GC_SCREEN_W) fb[cursor_y * GC_SCREEN_W + x] ^= 0xFFFF;
-        if (y >= 0 && y < GC_SCREEN_H) fb[y * GC_SCREEN_W + cursor_x] ^= 0xFFFF;
+        if (x >= 0 && x < w) fb[cy * pitch + x] ^= 0xFFFF;
+        if (y >= 0 && y < h) fb[y * pitch + cx] ^= 0xFFFF;
     }
 }
 
@@ -128,6 +130,13 @@ static void screen_blit_nn(int dest_w, int dest_h)
     }
 }
 
+static void render_frame(void)
+{
+    gc_render_rgb565(gc_frame, GC_SCREEN_W, palettes[palette_index]);
+    draw_cursor(gc_frame, GC_SCREEN_W, GC_SCREEN_W, GC_SCREEN_H, cursor_x, cursor_y, 4);
+}
+
+/* Draw the current Game.com frame on the LCD buffer being prepared */
 static void blit_emulator(void)
 {
     uint16_t *dest = lcd_get_active_buffer();
@@ -136,31 +145,29 @@ static void blit_emulator(void)
     switch (odroid_display_get_scaling_mode()) {
     case ODROID_DISPLAY_SCALING_OFF:
         /* 1:1, centred */
+        render_frame();
         for (int i = 0; i < GW_LCD_WIDTH * GW_LCD_HEIGHT; i++) dest[i] = border;
         screen_blit_nn(GC_SCREEN_W, GC_SCREEN_H);
         break;
     case ODROID_DISPLAY_SCALING_FULL:
         /* stretched to the whole screen */
+        render_frame();
         screen_blit_nn(GW_LCD_WIDTH, GW_LCD_HEIGHT);
         break;
     case ODROID_DISPLAY_SCALING_FIT:
     case ODROID_DISPLAY_SCALING_CUSTOM:
     default:
-        /* 1.5x keeps the aspect ratio and fills the height: 300x240 */
+        /* 1.5x keeps the aspect ratio and fills the height: 300x240, drawn straight from the
+           Game.com's video RAM (gc_video.c) */
         for (int y = 0; y < GW_LCD_HEIGHT; y++)
             for (int x = 0; x < 10; x++) {
                 dest[y * GW_LCD_WIDTH + x] = border;
                 dest[y * GW_LCD_WIDTH + GW_LCD_WIDTH - 1 - x] = border;
             }
-        screen_blit_nn(300, 240);
+        gc_video_fit(dest + 10, GW_LCD_WIDTH, palettes[palette_index]);
+        draw_cursor(dest + 10, GW_LCD_WIDTH, 300, 240, cursor_x * 3 / 2, cursor_y * 3 / 2, 6);
         break;
     }
-}
-
-static void render_frame(void)
-{
-    gc_render_rgb565(gc_frame, GC_SCREEN_W, palettes[palette_index]);
-    draw_cursor(gc_frame);
 }
 
 static void blit(void)
@@ -211,7 +218,6 @@ static void *Screenshot(void)
 {
     lcd_wait_for_vblank();
     lcd_clear_active_buffer();
-    render_frame();
     blit_emulator();
     return lcd_get_active_buffer();
 }
@@ -256,7 +262,6 @@ static bool palette_update_cb(odroid_dialog_choice_t *option, odroid_dialog_even
     if (event == ODROID_DIALOG_NEXT) palette_index = palette_index < PALETTE_COUNT - 1 ? palette_index + 1 : 0;
     if (event == ODROID_DIALOG_PREV || event == ODROID_DIALOG_NEXT) {
         odroid_settings_Palette_set(palette_index);
-        render_frame();
     }
     strcpy(option->value, palette_names[palette_index]);
     return event == ODROID_DIALOG_ENTER;
@@ -500,7 +505,6 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
             run_emulated_frame();
 
         if (drawFrame) {
-            render_frame();
             blit();
             lcd_swap();
         }

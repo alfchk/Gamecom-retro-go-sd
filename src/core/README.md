@@ -12,7 +12,10 @@ Emulation is unchanged. Two checks, both against upstream:
   the full machine state and the screen are bit-identical after every one of 3000 frames.
 - **Differential fuzzing**: random firmware, cartridges and inputs (260 runs of 300 to 1000 frames,
   99% of the CPU opcode handlers covered, with idle, timer and blitter stress runs): bit-identical
-  state after every frame. Audio is within 5/32768 (fixed point instead of `double`).
+  state after every frame.
+
+The sound is computed to the cycle (upstream: per instruction) and in fixed point, so its samples
+differ slightly from upstream's (on average by 5/32768); the sound generators' state is identical.
 
 Cost while playing (frames 500-1500, after the BIOS boot), in host instructions per emulated second,
 clang -O2 (close to the instruction count of the ARM build):
@@ -30,14 +33,18 @@ MegaMix copy or fill 20+ screens of pixels per frame.
 What changed:
 
 - **Register bank mirror** (`sm8500.c`): the 16 registers of the current bank were copied to
-  0000-000F after every instruction. Now only when the bank (PS0 & 0xF8) changes.
+  0000-000F after every instruction. Now only when the bank (PS0 & 0xF8) changes. SYS, PS0, PS1 and
+  SP are no longer reloaded from I/O RAM before every instruction (they are already equal), only
+  after a reset or a state load.
 - **Direct bus calls** (`tgc_core.c`, `TGC_DIRECT_BUS`): one translation unit, so the CPU calls the
   machine's bus without function pointers, reads its control registers straight from I/O RAM, and
   reads ROM, internal ROM and RAM through a page table.
 - **Interrupts**: the 8 sources are only scanned when a request is both latched and enabled.
 - **Fixed-point audio**: the mix ran in `double` after every instruction.
 - **Lazy peripherals**: timers, sound, UART and the LCD counter are advanced at the next event, or
-  just before the CPU touches one of their registers, instead of after every instruction. Writes to
+  just before the CPU touches one of their registers, instead of after every instruction. The sound
+  generators, the noise and the output samples are advanced together in time order inside
+  `update_sound`, so they are not events. Writes to
   the MMU and blitter registers do not disturb them. A timer whose interrupt request is still
   latched is not an event (a match would set it again); clearing the request or HALT catches up.
   Timers count many increments in one step.

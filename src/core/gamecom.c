@@ -104,17 +104,17 @@ static gc_machine_t M;
 static uint32_t pending;
 static int      events_dirty;     /* peripheral state changed: recompute the next event */
 static uint32_t next_event;        /* pending cycles at which the next event happens */
-static uint32_t next_tick;         /* pending cycles at which a sound generator or the noise ticks */
 /* What a write to I/O register 20-7F means for the lazily updated peripherals:
-   0 nothing (MMU, blitter, watchdog), 1 catch them up first (sound levels, DAC, wavetables),
-   2 catch them up and recompute the next event (UART, LCD timing, noise period, timers) */
+   0 nothing (MMU, blitter, watchdog), 1 catch them up first (sound),
+   2 catch them up and recompute the next event (UART, LCD timing, timers) */
 static uint8_t io_write_class(uint16_t a)
 {
-    if ((a >= 0x2B && a <= 0x2E) || (a >= 0x30 && a <= 0x32) || a == 0x4C || a == 0x4D || (a >= 0x50 && a <= 0x54))
+    if ((a >= 0x2B && a <= 0x2E) || (a >= 0x30 && a <= 0x32) || (a >= 0x50 && a <= 0x54))
         return 2;
-    if ((a >= 0x40 && a <= 0x4F) || (a >= 0x60 && a <= 0x7F)) return 1;
+    if ((a >= 0x40 && a <= 0x4F) || (a >= 0x60 && a <= 0x7F)) return 1;   /* sound: the mix only */
     return 0;
 }
+
 static void flush_pending(void);
 
 #ifdef TGC_TRACE
@@ -153,6 +153,7 @@ static size_t   aring_w, aring_r;
    because the mix runs after every CPU instruction and embedded targets have no fast double FPU. */
 static uint32_t sample_rate = 48000;
 static uint32_t sample_acc;
+static uint32_t sample_need;      /* cycles to the next output sample: ceil((cpu_clock - sample_acc) / sample_rate) */
 static int64_t  mix_sum;
 static uint32_t mix_cycles;
 static int32_t  dc_x, dc_y;        /* DC blocker state; dc_y is Q15 << 8 */
@@ -804,40 +805,64 @@ static inline int32_t sound_mix(void)
 
 static void update_sound(int cycles)
 {
-    for (int ch = 0; ch < 2; ch++) {
-        M.snd_acc[ch] += (uint32_t)cycles;
-        while (M.snd_period[ch] && M.snd_acc[ch] >= M.snd_period[ch]) {
-            M.snd_acc[ch] -= M.snd_period[ch];
-            sound_tick_channel(ch);
+    /* The generators, the noise and the output samples are advanced together in time order: the
+       mix changes exactly at each generator or noise tick, and each output sample averages the
+       mix over its own cycles. So any number of cycles can be done in one call (the peripherals
+       are updated lazily), and ticks need not be events. The generator and noise state comes out
+       the same as when advancing instruction by instruction. */
+    uint32_t n = (uint32_t)cycles;
+    for (;;) {
+        /* ticks that are due */
+        for (int ch = 0; ch < 2; ch++)
+            while (M.snd_period[ch] && M.snd_acc[ch] >= M.snd_period[ch]) {
+                M.snd_acc[ch] -= M.snd_period[ch];
+                sound_tick_channel(ch);
+            }
+        /* SG2 noise: undocumented, MAME leaves it silent. Simple 15-bit LFSR guess. */
+        if (M.sg2t > 0) {
+            uint32_t period = (uint32_t)M.sg2t * 2u;
+            while (M.noise_acc >= period) {
+                M.noise_acc -= period;
+                uint16_t bit = (uint16_t)((M.lfsr ^ (M.lfsr >> 1)) & 1);
+                M.lfsr = (uint16_t)((M.lfsr >> 1) | (bit << 14));
+            }
         }
-    }
-    /* SG2 noise: undocumented, MAME leaves it silent. Simple 15-bit LFSR guess. */
-    if (M.sg2t > 0) {
-        uint32_t period = (uint32_t)M.sg2t * 2u;
-        M.noise_acc += (uint32_t)cycles;
-        while (M.noise_acc >= period) {
-            M.noise_acc -= period;
-            uint16_t bit = (uint16_t)((M.lfsr ^ (M.lfsr >> 1)) & 1);
-            M.lfsr = (uint16_t)((M.lfsr >> 1) | (bit << 14));
-        }
-    }
+        if (!n) break;
 
-    /* Box-filter the mix down to the output rate */
-    mix_sum += (int64_t)sound_mix() * cycles;
-    mix_cycles += (uint32_t)cycles;
-    sample_acc += (uint32_t)cycles * sample_rate;
-    while (sample_acc >= cpu_clock) {
-        sample_acc -= cpu_clock;
-        int32_t v = mix_cycles ? (int32_t)(mix_sum / (int32_t)mix_cycles) : 0;
-        mix_sum = 0; mix_cycles = 0;
-        /* DC blocker: y = x - x[-1] + 0.995 * y[-1], with y kept at 8 extra bits of precision */
-        dc_y = ((v - dc_x) << 8) + (int32_t)(((int64_t)dc_y * 32604) >> 15);
-        dc_x = v;
-        int32_t s = (int32_t)(((int64_t)dc_y * 26000) >> 23);   /* y * 26000, y in Q15 << 8 */
-        if (s > 32767) s = 32767;
-        if (s < -32768) s = -32768;
-        size_t next = (aring_w + 1) % AUDIO_RING;
-        if (next != aring_r) { aring[aring_w] = (int16_t)s; aring_w = next; }
+        /* cycles until the next tick or output sample */
+        uint32_t seg = n;
+        for (int ch = 0; ch < 2; ch++)
+            if (M.snd_period[ch] && M.snd_period[ch] - M.snd_acc[ch] < seg) seg = M.snd_period[ch] - M.snd_acc[ch];
+        if (M.sg2t > 0) {
+            uint32_t period = (uint32_t)M.sg2t * 2u;
+            if (period - M.noise_acc < seg) seg = period - M.noise_acc;
+        }
+        if (sample_need < seg) seg = sample_need;
+
+        const int32_t m = sound_mix();
+        mix_sum += (int64_t)m * seg;
+        mix_cycles += seg;
+        sample_acc += seg * sample_rate;
+        sample_need -= seg;
+        M.snd_acc[0] += seg;
+        M.snd_acc[1] += seg;
+        if (M.sg2t > 0) M.noise_acc += seg;
+        n -= seg;
+
+        if (!sample_need) {
+            sample_acc -= cpu_clock;
+            sample_need = (cpu_clock - sample_acc + sample_rate - 1) / sample_rate;
+            int32_t v = mix_cycles ? (int32_t)(mix_sum / (int32_t)mix_cycles) : 0;
+            mix_sum = 0; mix_cycles = 0;
+            /* DC blocker: y = x - x[-1] + 0.995 * y[-1], with y kept at 8 extra bits of precision */
+            dc_y = ((v - dc_x) << 8) + (int32_t)(((int64_t)dc_y * 32604) >> 15);
+            dc_x = v;
+            int32_t smp = (int32_t)(((int64_t)dc_y * 26000) >> 23);   /* y * 26000, y in Q15 << 8 */
+            if (smp > 32767) smp = 32767;
+            if (smp < -32768) smp = -32768;
+            size_t next = (aring_w + 1) % AUDIO_RING;
+            if (next != aring_r) { aring[aring_w] = (int16_t)smp; aring_w = next; }
+        }
     }
 }
 
@@ -845,9 +870,8 @@ static void update_sound(int cycles)
 /* Idle skipping. While the CPU is halted, the core used to advance 4 cycles at a time, which costs
    more than running code. Instead, once a halted step has run and the CPU is still halted, it
    advances straight to just before the next event that could change anything: a timer or clock
-   interrupt, the end of the frame, a sound generator or noise tick (they change the mix), an audio
-   output sample, a UART event or a blitter request. Up to that point each halted step only adds to
-   counters, so one big step gives exactly the same state as many small ones. */
+   interrupt, the end of the frame, a UART event or a blitter request. Up to that point each halted
+   step only adds to counters, so one big step gives exactly the same state as many small ones. */
 static uint32_t timer_event_cycles(const gc_timer_t *tm, uint8_t value)
 {
     /* increments until the up-counter reaches its compare value (see update_timers) */
@@ -875,20 +899,7 @@ static uint32_t cycles_to_next_event(void)
         EV(timer_event_cycles(tm, M.ram[t ? R_TM1D : R_TM0D]));
     }
     if (M.clk_enabled) EV(M.clk_period > M.clk_count ? M.clk_period - M.clk_count : 0);
-    for (int ch = 0; ch < 2; ch++)
-        if (M.snd_period[ch]) EV(M.snd_period[ch] > M.snd_acc[ch] ? M.snd_period[ch] - M.snd_acc[ch] : 0);
-    if (M.sg2t > 0) {
-        uint32_t period = (uint32_t)M.sg2t * 2u;
-        EV(period > M.noise_acc ? period - M.noise_acc : 0);
-    }
-    {   /* the ticks that change the mix (see gc_run_frame) */
-        uint32_t t = UINT32_MAX;
-        for (int ch = 0; ch < 2; ch++)
-            if (M.snd_period[ch]) { uint32_t e = M.snd_period[ch] > M.snd_acc[ch] ? M.snd_period[ch] - M.snd_acc[ch] : 0; if (e < t) t = e; }
-        if (M.sg2t > 0) { uint32_t period = (uint32_t)M.sg2t * 2u; uint32_t e = period > M.noise_acc ? period - M.noise_acc : 0; if (e < t) t = e; }
-        next_tick = t;
-    }
-    if (sample_rate) EV((cpu_clock - sample_acc + sample_rate - 1) / sample_rate);
+    /* Sound generator and noise ticks are not events: update_sound handles them in time order. */
     if (M.tx_busy) { uint32_t cc = uart_char_cycles(); EV(cc > M.tx_count ? cc - M.tx_count : 0); }
     if (M.ram[R_URTC] & URTC_RE) {
         if (!M.rx_busy && serial_rx_r != serial_rx_w) EV(0);
@@ -951,6 +962,14 @@ static const uint8_t *lcd_pens(void)
     return pals[(M.ram[R_LCDC] >> 4) & 3];
 }
 
+const uint8_t *gc_screen(uint8_t pens[4])
+{
+    const uint8_t *pen = lcd_pens();
+    if (!pen) return NULL;
+    for (int i = 0; i < 4; i++) pens[i] = pen[i];
+    return &M.vram[(M.ram[R_LCDC] & 0x40) ? 0x2000 : 0];
+}
+
 uint8_t gc_pixel_pen(int x, int y)
 {
     const uint8_t *pen = lcd_pens();
@@ -998,7 +1017,6 @@ static void flush_pending(void)
     uint32_t n = pending;
     pending = 0;
     next_event = next_event > n ? next_event - n : 0;   /* still the same event, n cycles closer */
-    if (next_tick != UINT32_MAX) next_tick = next_tick > n ? next_tick - n : 0;
     advance(n);
 }
 
@@ -1033,19 +1051,12 @@ void gc_run_frame(void)
         if (was_halted) ST.halted_cycles += (uint64_t)c;
         pending += (uint32_t)c;
         if (pending >= next_event) {
-            /* Advance the earlier instructions, then this one on its own, exactly as when every
-               instruction was followed by an update. */
-            uint32_t earlier = pending - (uint32_t)c;
+            /* An event happens during this instruction: bring the peripherals up to date (the
+               event itself, e.g. a timer interrupt, is raised at the end of this instruction, as
+               when every instruction was followed by an update) */
             uint32_t total = pending;
             pending = 0;
-            if (total >= next_tick) {
-                /* a sound generator or the noise ticks during this instruction: the earlier
-                   instructions used the mix from before the tick */
-                if (earlier) advance(earlier);
-                advance((uint32_t)c);
-            } else {
-                advance(total);   /* same mix throughout: one step gives the same result */
-            }
+            advance(total);
             if (M.frame_pos >= M.frame_cycles) {
                 M.frame_pos -= M.frame_cycles;
                 render_frame();
@@ -1263,7 +1274,7 @@ TGC_BUS_DECL uint8_t gc_bus_read(uint16_t a)
 {
     const uint8_t *p = read_page[a >> 13];
     if (p) return p[a & 0x1FFF];
-    if (a >= 0x1000) return irom[a - 0x1000];                 /* internal ROM */
+    if (a >= 0x1000 && a < 0x2000) return irom[a - 0x1000];   /* internal ROM */
     if (a >= 0x80 && a < 0x0400) return M.ram[a];             /* internal RAM */
     return bus_read(a);
 }
@@ -1308,6 +1319,7 @@ void gc_reset(void)
     aring_r = aring_w = 0;
     serial_rx_r = serial_rx_w = 0;
     sample_acc = 0; mix_sum = 0; mix_cycles = 0; dc_x = dc_y = 0;
+    sample_need = (cpu_clock + sample_rate - 1) / sample_rate;
     if (!lut_ready) sound_init_luts();
 #ifndef TGC_NO_FRAMEBUF
     memset(framebuf, 4, sizeof(framebuf));
@@ -1337,6 +1349,8 @@ void gc_set_cpu_clock(uint32_t hz)
     if (hz < 1000000u) hz = 1000000u;
     if (hz > 20000000u) hz = 20000000u;
     cpu_clock = hz;
+    if (sample_acc >= cpu_clock) sample_acc = 0;
+    sample_need = (cpu_clock - sample_acc + sample_rate - 1) / sample_rate;
 }
 
 uint32_t gc_cpu_clock(void) { return cpu_clock; }
@@ -1382,7 +1396,13 @@ void gc_set_stylus(int x, int y, int pressed)
     stylus_down = pressed ? 1 : 0;
 }
 
-void gc_set_sample_rate(double rate) { if (rate > 1000.0) sample_rate = (uint32_t)(rate + 0.5); }
+void gc_set_sample_rate(double rate)
+{
+    if (rate <= 1000.0) return;
+    sample_rate = (uint32_t)(rate + 0.5);
+    if (sample_acc >= cpu_clock) sample_acc = 0;
+    sample_need = (cpu_clock - sample_acc + sample_rate - 1) / sample_rate;
+}
 void gc_set_noise_enabled(int e) { noise_enabled = e; }
 
 size_t gc_read_audio(int16_t *dst, size_t max)

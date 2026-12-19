@@ -73,6 +73,7 @@ static sm8500_halted_fn halted_cb;
 /* Register bank currently mirrored at 0000-000F (-1 = unknown, refresh on next PS0 write).
    Not part of the save state: the mirror itself is in the machine RAM, which is saved. */
 static int mirror_bank = -1;
+static int regs_from_ram = 1;   /* reload SYS/PS0/PS1/SP from I/O RAM before the next instruction */
 uint32_t sm8500_stop_count;
 
 /* Names used by sm85ops.h */
@@ -107,7 +108,16 @@ static void get_sp(void)
     if (m_SYS & 0x40) m_SP |= (uint16_t)(reg_rd(0x1c) << 8);
 }
 
-static uint8_t mem_readbyte(uint32_t offset)
+#ifdef TGC_IO_RAM
+/* Memory accesses: the common cases (register file, internal RAM) first; I/O registers and the
+   rest go through mem_writebyte_io. (Forcing these inline grows the code past the 64 KB ITCM for
+   about 3% less work, so the compiler decides.) */
+#define MEM_INLINE static
+#else
+#define MEM_INLINE static
+#endif
+
+MEM_INLINE uint8_t mem_readbyte(uint32_t offset)
 {
     offset &= 0xffff;
     if (offset < 0x10)
@@ -115,16 +125,26 @@ static uint8_t mem_readbyte(uint32_t offset)
     return bus_read((uint16_t)offset);
 }
 
-static void mem_writebyte(uint32_t offset, uint8_t data)
+static void mem_writebyte_io(uint32_t offset, uint8_t data);
+
+MEM_INLINE void mem_writebyte(uint32_t offset, uint8_t data)
 {
     offset &= 0xffff;
 #ifdef TGC_IO_RAM
+    if (offset >= 0x80 && offset < 0x400) { TGC_IO_RAM[offset] = data; return; }   /* internal RAM */
     if (offset < 0x10) {   /* register file + its mirror in I/O RAM; no bus side effects */
         m_register_ram[offset + (m_PS0 & 0xF8)] = data;
         TGC_IO_RAM[offset] = data;
         return;
     }
-#else
+#endif
+    mem_writebyte_io(offset, data);
+}
+
+/* The rest: I/O registers (with their side effects), VRAM, extended RAM */
+static __attribute__((noinline)) void mem_writebyte_io(uint32_t offset, uint8_t data)
+{
+#ifndef TGC_IO_RAM
     if (offset < 0x10)
         m_register_ram[offset + (m_PS0 & 0xF8)] = data;
 #endif
@@ -183,6 +203,7 @@ void sm8500_init(sm8500_read_fn rd, sm8500_write_fn wr, sm8500_halted_fn halted)
 void sm8500_reset(void)
 {
     mirror_bank = -1;
+    regs_from_ram = 1;
     memset(m_register_ram, 0, sizeof(m_register_ram));
     m_PC = 0x1020;
     m_clock_changed = 0;
@@ -283,10 +304,19 @@ int sm8500_step(void)
     if (!m_halted) {
         m_oldpc = m_PC;
         uint8_t op = mem_readbyte(m_PC++);
-        m_SYS = reg_rd(0x19);
-        m_PS0 = reg_rd(0x1e);
-        m_PS1 = reg_rd(0x1f);
-        get_sp();
+        if (regs_from_ram) {
+            /* after a reset or a state load: SYS, PS0, PS1 and SP come from I/O RAM */
+            m_SYS = reg_rd(0x19);
+            m_PS0 = reg_rd(0x1e);
+            m_PS1 = reg_rd(0x1f);
+            get_sp();
+            regs_from_ram = 0;
+        } else if (!(m_SYS & 0x40)) {
+            /* MAME reloaded these from I/O RAM before every instruction. They are already equal:
+               the end of each instruction writes them there, and every write to them through
+               memory updates the CPU too. Only the 8-bit stack pointer needs the reload's masking. */
+            m_SP &= 0xFF;
+        }
         switch (op) {
 #include "sm85ops.h"
         }
@@ -342,4 +372,4 @@ int sm8500_is_halted(void) { return m_halted; }
 
 int  sm8500_state_size(void) { return (int)sizeof(S); }
 void sm8500_state_save(uint8_t *dst) { memcpy(dst, &S, sizeof(S)); }
-void sm8500_state_load(const uint8_t *src) { memcpy(&S, src, sizeof(S)); mirror_bank = -1; }
+void sm8500_state_load(const uint8_t *src) { memcpy(&S, src, sizeof(S)); mirror_bank = -1; regs_from_ram = 1; }
