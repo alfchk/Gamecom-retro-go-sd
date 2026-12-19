@@ -424,7 +424,7 @@ typedef struct {
     int8_t cart_sel;
 } dma_regs_t;
 
-#define BLIT_CHAIN_MAX 6
+#define BLIT_CHAIN_MAX 16
 #define BLIT_OUTSIDE_MAX 256
 typedef struct { dma_regs_t op[BLIT_CHAIN_MAX]; int n; uint32_t rect; } blit_chain_t;
 /* A chain that was run: the page past the rectangle before it ran, and the page it gave */
@@ -438,6 +438,7 @@ static blit_chain_t  blit_pending[2];                /* recorded, not run yet (n
 static blit_result_t blit_results[2][BLIT_RESULTS];  /* per page; chain.n = 0: free */
 static int8_t        blit_current[2] = { -1, -1 };    /* the result the page holds now (-1: unknown) */
 static uint8_t       blit_victim[2];
+static int deferred_blits = 1;
 static void vram_page_touch(int p);
 static void vram_need_all(void);
 static void vram_lazy_reset(void);
@@ -722,11 +723,10 @@ static void blit_run(const dma_regs_t *r)
 /* Deferred blits. VRAM is write-only for the CPU: what is drawn there only matters when it is
    shown, saved, read by another blit or written by the CPU. Some games redraw the same screen
    many times per frame (Fighters MegaMix fills both pages and draws the same full-screen text 40
-   times a frame). So a blit that fills a whole screen rectangle with one shade, and the blits
-   from ROM that follow it inside that rectangle, are only recorded. When the page is needed, the
-   recorded chain is run, unless it is the very chain that produced the page's current content
-   (nothing else has written the page since), in which case the content is already right. ROM
-   never changes, so the same chain always gives the same result. */
+   times a frame). So a blit that overwrites a whole screen rectangle from the top of the page
+   with one shade or from ROM, and the blits from ROM or from the same page that follow it, are
+   only recorded. When the page is needed, the recorded chain is run (or its result reused, see
+   vram_page_need). ROM never changes, so the same chain always gives the same result. */
 
 static int blit_chain_equal(const blit_chain_t *a, const blit_chain_t *b)
 {
@@ -796,10 +796,12 @@ static void handle_dma(void)
     const int overwrite = r.dmc & 1;
     const int fill = ((pal ^ (pal >> 2)) & 0x3F) == 0 && ((pal ^ (pal >> 4)) & 0x0F) == 0;
     int recorded = 0;
-    if (mode != 0x06) {
+    if (deferred_blits && mode != 0x06) {
         /* a whole rectangle from the top of the page, one shade whatever the source */
         const uint32_t rect = (uint32_t)(r.dmdy + 1) * w;
-        if (overwrite && fill && r.dmx2 == 0 && r.dmy2 == 0 && (uint32_t)r.dmdx + 1 == 4 * w &&
+        /* ROM source: the kernel, or a cartridge that is there (else the blitter reads VRAM) */
+        const int from_rom = mode == 0x02 && (r.dmbr < 16 || (r.cart_sel >= 0 && cart[r.cart_sel]));
+        if (overwrite && (fill || from_rom) && r.dmx2 == 0 && r.dmy2 == 0 && (uint32_t)r.dmdx + 1 == 4 * w &&
             rect <= 0x2000 && rect >= 0x2000 - BLIT_OUTSIDE_MAX) {
             /* the chain recorded so far first (it may have written past the rectangle); when it
                is the chain that made the page, that is only a comparison */
@@ -808,7 +810,7 @@ static void handle_dma(void)
             c->n = 1; c->rect = rect; c->op[0] = r;
             recorded = 1;
         } else if (blit_pending[dp].n && blit_pending[dp].n < BLIT_CHAIN_MAX &&
-                   (mode == 0x02 || (mode == 0x00 && (r.dmvp & 1) == dp))) {
+                   (from_rom || (mode == 0x00 && (r.dmvp & 1) == dp))) {
             /* from ROM, or from the same page: depends only on the page and ROM */
             blit_chain_t *c = &blit_pending[dp];
             c->op[c->n++] = r;
@@ -1609,6 +1611,7 @@ void gc_set_sample_rate(double rate)
     sample_need = (cpu_clock - sample_acc + sample_rate - 1) / sample_rate;
 }
 void gc_set_noise_enabled(int e) { noise_enabled = e; }
+void gc_set_deferred_blits(int e) { deferred_blits = e ? 1 : 0; }
 
 size_t gc_read_audio(int16_t *dst, size_t max)
 {

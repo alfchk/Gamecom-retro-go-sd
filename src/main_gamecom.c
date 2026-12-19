@@ -294,6 +294,17 @@ static bool speed_update_cb(odroid_dialog_choice_t *option, odroid_dialog_event_
     return event == ODROID_DIALOG_ENTER;
 }
 
+static bool deferred_blits = true;
+static bool deferred_update_cb(odroid_dialog_choice_t *option, odroid_dialog_event_t event, uint32_t repeat)
+{
+    if (event == ODROID_DIALOG_PREV || event == ODROID_DIALOG_NEXT) {
+        deferred_blits = !deferred_blits;
+        gc_set_deferred_blits(deferred_blits);
+    }
+    strcpy(option->value, deferred_blits ? "On" : "Off");
+    return event == ODROID_DIALOG_ENTER;
+}
+
 static void speed_init(void)
 {
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
@@ -494,6 +505,7 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
     char ab_value[16];
     char autostart_value[16];
     char speed_value[16];
+    char deferred_value[16];
     odroid_gamepad_state_t joystick;
     odroid_dialog_choice_t options[] = {
         {100, "Palette", palette_value, 1, &palette_update_cb},
@@ -502,6 +514,7 @@ int app_main_gamecom(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
         {103, "Press SOUND", "", 1, &press_sound_cb},
         {104, "Auto-start cartridge", autostart_value, 1, &autostart_update_cb},
         {105, "Show speed", speed_value, 1, &speed_update_cb},
+        {106, "Deferred blits", deferred_value, 1, &deferred_update_cb},
         ODROID_DIALOG_CHOICE_LAST
     };
 

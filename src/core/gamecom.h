@@ -91,6 +91,8 @@ void gc_set_stylus(int x, int y, int pressed);
 /* Audio: mono signed 16-bit. Set output rate (call before running). */
 void gc_set_sample_rate(double rate);
 void gc_set_noise_enabled(int enabled);
+/* Record full-screen redraws and run them only when the screen is needed (default on; same result) */
+void gc_set_deferred_blits(int e);
 /* Copy up to max samples generated so far; returns count copied. */
 size_t gc_read_audio(int16_t *dst, size_t max);
 
